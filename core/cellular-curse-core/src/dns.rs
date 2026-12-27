@@ -1,12 +1,22 @@
-use crate::config::{DnsConfig, DnsUpstreamMode, CellularCurseConfig};
+use crate::config::{CellularCurseConfig, DnsConfig, DnsUpstreamMode};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use crate::darwin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-#[cfg(unix)]
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
+use tokio::sync::RwLock;
+
+#[cfg(feature = "encrypted-dns")]
+use crate::darwin;
+#[cfg(all(unix, feature = "encrypted-dns"))]
 use std::os::fd::AsRawFd;
-use tokio::net::TcpSocket;
+#[cfg(feature = "encrypted-dns")]
+use std::sync::{Once, OnceLock};
+#[cfg(feature = "encrypted-dns")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "encrypted-dns")]
+use tokio::net::{TcpSocket, TcpStream};
 
 static DNS_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -43,7 +53,12 @@ pub fn extract_min_dns_ttl(packet: &[u8]) -> u64 {
         if pos + 10 > packet.len() {
             break;
         }
-        let ttl = u32::from_be_bytes([packet[pos + 4], packet[pos + 5], packet[pos + 6], packet[pos + 7]]);
+        let ttl = u32::from_be_bytes([
+            packet[pos + 4],
+            packet[pos + 5],
+            packet[pos + 6],
+            packet[pos + 7],
+        ]);
         let rdlen = u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]) as usize;
         pos += 10 + rdlen;
         if pos > packet.len() {
@@ -53,16 +68,6 @@ pub fn extract_min_dns_ttl(packet: &[u8]) -> u64 {
     }
     u64::from(min_ttl.unwrap_or(60)).clamp(10, 3600)
 }
-use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
-
-#[cfg(feature = "encrypted-dns")]
-use std::sync::Once;
-#[cfg(feature = "encrypted-dns")]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(feature = "encrypted-dns")]
-use tokio::net::TcpStream;
 
 #[cfg(feature = "encrypted-dns")]
 static RUSTLS_INIT: Once = Once::new();
@@ -341,6 +346,7 @@ fn build_rustls_client_config(alpn: Vec<Vec<u8>>) -> Option<Arc<rustls::ClientCo
     make(alpn)
 }
 
+#[cfg(feature = "encrypted-dns")]
 async fn connect_dns_tcp_bound(addr_str: &str, uplink: &str) -> Option<TcpStream> {
     let mut addrs = tokio::net::lookup_host(addr_str).await.ok()?;
     let target = addrs.next()?;
@@ -647,7 +653,11 @@ pub async fn run_smart_dns_server(
                                 w.clear();
                             }
                         }
-                        let ttl_secs = if rcode == 3 { 15 } else { extract_min_dns_ttl(&resp) };
+                        let ttl_secs = if rcode == 3 {
+                            15
+                        } else {
+                            extract_min_dns_ttl(&resp)
+                        };
                         w.insert(
                             key,
                             CacheEntry {
@@ -686,7 +696,6 @@ async fn forward_udp(query: &[u8], upstream: &str) -> Option<Vec<u8>> {
     None
 }
 
-
 fn build_dns_query(host: &str, qtype: u16) -> Option<Vec<u8>> {
     let clean = host.trim().trim_end_matches('.');
     if clean.is_empty() || clean.len() > 253 {
@@ -718,7 +727,11 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
             return Some(pos + 1);
         }
         if (len & 0xC0) == 0xC0 {
-            return if pos + 2 <= pkt.len() { Some(pos + 2) } else { None };
+            return if pos + 2 <= pkt.len() {
+                Some(pos + 2)
+            } else {
+                None
+            };
         }
         pos += 1 + (len as usize);
         if pos > pkt.len() {
@@ -813,10 +826,9 @@ mod tests {
     #[test]
     fn parses_dns_aaaa_query_and_builds_empty_noerror() {
         let pkt: Vec<u8> = vec![
-            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
-            0x03, b'c', b'o', b'm', 0x00,
-            0x00, 0x1c, 0x00, 0x01,
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x1c, 0x00,
+            0x01,
         ];
         let q = parse_dns_question(&pkt).expect("valid dns query");
         assert_eq!(q.qname, "example.com");
@@ -830,10 +842,9 @@ mod tests {
     #[test]
     fn builds_pinned_a_record_response() {
         let pkt: Vec<u8> = vec![
-            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
-            0x03, b'c', b'o', b'm', 0x00,
-            0x00, 0x01, 0x00, 0x01,
+            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00,
+            0x01,
         ];
         let resp = build_a_record_response(&pkt, Ipv4Addr::new(1, 2, 3, 4)).expect("a record");
         assert_eq!(resp[0], 0xAB);
@@ -865,11 +876,13 @@ mod tests {
     #[test]
     fn decodes_http_doh_responses_plain_and_chunked() {
         let wire = vec![0xAA; 20];
-        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".to_vec();
+        let mut raw =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".to_vec();
         raw.extend_from_slice(&wire);
         assert_eq!(decode_http_dns_response(&raw), Some(wire.clone()));
 
-        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n".to_vec();
+        let mut chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n".to_vec();
         chunked.extend_from_slice(&wire);
         chunked.extend_from_slice(b"\r\n0\r\n\r\n");
         assert_eq!(decode_http_dns_response(&chunked), Some(wire));
