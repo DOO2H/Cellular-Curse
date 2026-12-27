@@ -114,6 +114,124 @@ struct Ipv6EnforcementStatus: Codable, Equatable {
     }
 }
 
+struct UtunStatus: Codable, Equatable {
+    var active: Bool
+    var ifname: String
+    var tunnel_ip: String
+    var peer_ip: String
+    var mtu: UInt16
+    var uplink_iface: String
+    var routes_installed: Bool
+    var packets_rx: UInt64
+    var packets_tx: UInt64
+    var bytes_rx: UInt64
+    var bytes_tx: UInt64
+    var dns_intercepted: UInt64
+    var icmp_replied: UInt64
+    var ipv6_dropped: UInt64
+    var udp_sessions: Int
+    var last_error: String
+
+    init(
+        active: Bool = false,
+        ifname: String = "",
+        tunnel_ip: String = "198.18.0.1",
+        peer_ip: String = "198.18.0.2",
+        mtu: UInt16 = 1420,
+        uplink_iface: String = "",
+        routes_installed: Bool = false,
+        packets_rx: UInt64 = 0,
+        packets_tx: UInt64 = 0,
+        bytes_rx: UInt64 = 0,
+        bytes_tx: UInt64 = 0,
+        dns_intercepted: UInt64 = 0,
+        icmp_replied: UInt64 = 0,
+        ipv6_dropped: UInt64 = 0,
+        udp_sessions: Int = 0,
+        last_error: String = ""
+    ) {
+        self.active = active
+        self.ifname = ifname
+        self.tunnel_ip = tunnel_ip
+        self.peer_ip = peer_ip
+        self.mtu = mtu
+        self.uplink_iface = uplink_iface
+        self.routes_installed = routes_installed
+        self.packets_rx = packets_rx
+        self.packets_tx = packets_tx
+        self.bytes_rx = bytes_rx
+        self.bytes_tx = bytes_tx
+        self.dns_intercepted = dns_intercepted
+        self.icmp_replied = icmp_replied
+        self.ipv6_dropped = ipv6_dropped
+        self.udp_sessions = udp_sessions
+        self.last_error = last_error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        ifname = try c.decodeIfPresent(String.self, forKey: .ifname) ?? ""
+        tunnel_ip = try c.decodeIfPresent(String.self, forKey: .tunnel_ip) ?? "198.18.0.1"
+        peer_ip = try c.decodeIfPresent(String.self, forKey: .peer_ip) ?? "198.18.0.2"
+        mtu = try c.decodeIfPresent(UInt16.self, forKey: .mtu) ?? 1420
+        uplink_iface = try c.decodeIfPresent(String.self, forKey: .uplink_iface) ?? ""
+        routes_installed = try c.decodeIfPresent(Bool.self, forKey: .routes_installed) ?? false
+        packets_rx = try c.decodeIfPresent(UInt64.self, forKey: .packets_rx) ?? 0
+        packets_tx = try c.decodeIfPresent(UInt64.self, forKey: .packets_tx) ?? 0
+        bytes_rx = try c.decodeIfPresent(UInt64.self, forKey: .bytes_rx) ?? 0
+        bytes_tx = try c.decodeIfPresent(UInt64.self, forKey: .bytes_tx) ?? 0
+        dns_intercepted = try c.decodeIfPresent(UInt64.self, forKey: .dns_intercepted) ?? 0
+        icmp_replied = try c.decodeIfPresent(UInt64.self, forKey: .icmp_replied) ?? 0
+        ipv6_dropped = try c.decodeIfPresent(UInt64.self, forKey: .ipv6_dropped) ?? 0
+        udp_sessions = try c.decodeIfPresent(Int.self, forKey: .udp_sessions) ?? 0
+        last_error = try c.decodeIfPresent(String.self, forKey: .last_error) ?? ""
+    }
+}
+
+struct UtunConfig: Codable, Equatable {
+    var enabled: Bool
+    var tunnel_ip: String
+    var peer_ip: String
+    var mtu: UInt16
+    var capture_default_route: Bool
+    var intercept_dns: Bool
+    var relay_udp: Bool
+    var drop_ipv6_in_tunnel: Bool
+
+    init(
+        enabled: Bool = false,
+        tunnel_ip: String = "198.18.0.1",
+        peer_ip: String = "198.18.0.2",
+        mtu: UInt16 = 1420,
+        capture_default_route: Bool = false,
+        intercept_dns: Bool = true,
+        relay_udp: Bool = true,
+        drop_ipv6_in_tunnel: Bool = false
+    ) {
+        self.enabled = enabled
+        self.tunnel_ip = tunnel_ip
+        self.peer_ip = peer_ip
+        self.mtu = mtu
+        self.capture_default_route = capture_default_route
+        self.intercept_dns = intercept_dns
+        self.relay_udp = relay_udp
+        self.drop_ipv6_in_tunnel = drop_ipv6_in_tunnel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        tunnel_ip = try c.decodeIfPresent(String.self, forKey: .tunnel_ip) ?? "198.18.0.1"
+        peer_ip = try c.decodeIfPresent(String.self, forKey: .peer_ip) ?? "198.18.0.2"
+        mtu = try c.decodeIfPresent(UInt16.self, forKey: .mtu) ?? 1420
+        capture_default_route = try c.decodeIfPresent(Bool.self, forKey: .capture_default_route) ?? false
+        intercept_dns = try c.decodeIfPresent(Bool.self, forKey: .intercept_dns) ?? true
+        relay_udp = try c.decodeIfPresent(Bool.self, forKey: .relay_udp) ?? true
+        drop_ipv6_in_tunnel = try c.decodeIfPresent(Bool.self, forKey: .drop_ipv6_in_tunnel) ?? false
+    }
+}
+
 struct DaemonSnapshot: Codable {
     var version: String
     var uptime_secs: UInt64
@@ -134,10 +252,11 @@ struct DaemonSnapshot: Codable {
     var error_log_count: UInt64
     var last_speedtest: SpeedTriggerReport?
     var ipv6_status: Ipv6EnforcementStatus
+    var utun_status: UtunStatus
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.0.0"
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.1.0"
         uptime_secs = try c.decodeIfPresent(UInt64.self, forKey: .uptime_secs) ?? 0
         bypass_until_unix = try c.decodeIfPresent(UInt64.self, forKey: .bypass_until_unix) ?? 0
         total_bytes_up = try c.decodeIfPresent(UInt64.self, forKey: .total_bytes_up) ?? 0
@@ -156,6 +275,7 @@ struct DaemonSnapshot: Codable {
         error_log_count = try c.decodeIfPresent(UInt64.self, forKey: .error_log_count) ?? 0
         last_speedtest = try c.decodeIfPresent(SpeedTriggerReport.self, forKey: .last_speedtest)
         ipv6_status = try c.decodeIfPresent(Ipv6EnforcementStatus.self, forKey: .ipv6_status) ?? Ipv6EnforcementStatus()
+        utun_status = try c.decodeIfPresent(UtunStatus.self, forKey: .utun_status) ?? UtunStatus()
     }
 }
 
@@ -441,6 +561,7 @@ struct CellularCurseConfig: Codable, Equatable {
     var ipv6: Ipv6Config
     var performance: PerformanceConfig
     var dns: DnsConfig
+    var utun: UtunConfig
     var ui: UiConfig
     var rules: [String: HostRule]
     var device_policies: [String: DevicePolicy]
@@ -457,6 +578,7 @@ struct CellularCurseConfig: Codable, Equatable {
         ipv6 = try c.decode(Ipv6Config.self, forKey: .ipv6)
         performance = try c.decode(PerformanceConfig.self, forKey: .performance)
         dns = try c.decode(DnsConfig.self, forKey: .dns)
+        utun = try c.decodeIfPresent(UtunConfig.self, forKey: .utun) ?? UtunConfig()
         ui = try c.decode(UiConfig.self, forKey: .ui)
         rules = try c.decodeIfPresent([String: HostRule].self, forKey: .rules) ?? [:]
         device_policies = try c.decodeIfPresent([String: DevicePolicy].self, forKey: .device_policies) ?? [:]

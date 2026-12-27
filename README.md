@@ -1,8 +1,8 @@
-# Cellular Curse v2.0.0 (iOS RootHide & Rootless)
+# Cellular Curse v2.1.0 (iOS RootHide & Rootless)
 
 محرك شبكة متقدم لنظام iOS (دعم كامل لـ **Dopamine RootHide `iphoneos-arm64e`** و**Rootless `iphoneos-arm64`**) مبني بلغة Rust + Darwin/XNU C Shim + واجهة SwiftUI عربية أصلية ولوحة تحكم ويب مدمجة.
 
-## أبرز ما هو جديد في الإصدار v2.0.0
+## أبرز ما هو جديد في الإصدار v2.1.0
 
 ### 1. إغلاق IPv6 الفعلي متعدد الطبقات (Real IPv6 Lockdown)
 - **جدار PF تحت المرساة الفعلية للنظام (`com.apple/cellularcurse`)**: تحميل القواعد داخل المرساة الفرعية المقيّمة فعلياً من نواة XNU مع تفعيل `pfctl -E`، وإغلاق كامل لحركة `inet6` (TCP / UDP / ICMPv6 Router Solicitation & Advertisement) ومنع تسرب IPv6 للآيفون ولعملاء نقطة الاتصال (`bridge100`).
@@ -46,3 +46,8 @@ chmod +x scripts/build_ios_rootless.sh scripts/build_ios_roothide.sh scripts/gen
 ./scripts/build_ios_roothide.sh
 ./scripts/generate_sileo_repo.sh
 ```
+
+
+## What's New in v2.1.0
+- **Pure Rust `utun` L3 Tunnel (`core/cellular-curse-core/src/utun.rs`)**: Zero extra external crates; implements Darwin 4-byte `AF_INET`/`AF_INET6` framing, RFC 1071 IPv4/ICMP/UDP checksums, local ICMP Echo Reply diagnostics, DNS interception to Smart DNS, and uplink-bound UDP NAT relay (`IP_BOUND_IF`) with RAII route rollback and no PF conflict.
+- **Custom App Icon**: Embedded across `app/CellularCurseApp/Resources/` (`120px`, `152px`, `167px`, `180px`, `1024px`, `AppLogo.png`), `Info.plist`, RootHide/Rootless build scripts, and `ContentView.swift`.

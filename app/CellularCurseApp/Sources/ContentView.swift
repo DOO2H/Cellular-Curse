@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private enum SpeedUnit: UInt64, CaseIterable, Identifiable {
     case bps = 1
@@ -106,16 +107,36 @@ struct ContentView: View {
                     }
 
                     Section("ملخص الحالة") {
-                        HStack {
-                            statusPill(
-                                text: snap.config.safe_standby ? "Safe-Standby" : "نشط (Active)",
-                                color: snap.config.safe_standby ? .orange : .green
-                            )
+                        HStack(spacing: 12) {
+                            if let iconImg = UIImage(named: "AppLogo") ?? UIImage(named: "AppIcon60x60@3x") ?? UIImage(named: "AppIcon60x60@2x") {
+                                Image(uiImage: iconImg)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 48, height: 48)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .shadow(color: .black.opacity(0.25), radius: 4, x: 0, y: 2)
+                            } else {
+                                Image(systemName: "bolt.shield.fill")
+                                    .font(.title2)
+                                    .foregroundColor(.cyan)
+                                    .frame(width: 48, height: 48)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Cellular Curse")
+                                    .font(.headline.bold())
+                                HStack(spacing: 8) {
+                                    statusPill(
+                                        text: snap.config.safe_standby ? "Safe-Standby" : "نشط (Active)",
+                                        color: snap.config.safe_standby ? .orange : .green
+                                    )
+                                    Text("v\(snap.version)")
+                                        .font(.caption.monospaced())
+                                        .foregroundColor(.secondary)
+                                }
+                            }
                             Spacer()
-                            Text("v\(snap.version)")
-                                .font(.caption.monospaced())
-                                .foregroundColor(.secondary)
                         }
+                        .padding(.vertical, 2)
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                             kpiCard("الاتصالات النشطة", "\(snap.active_connections)", "\(snap.devices.count) جهاز")
                             kpiCard("منفذ الإنترنت", snap.capabilities.detected_uplink, "SC: \(snap.capabilities.sc_ok == true ? "OK" : "NO")")
@@ -151,6 +172,38 @@ struct ContentView: View {
                             }
                             .padding(.vertical, 2)
                         }
+                    }
+
+                    Section("نفق النواة utun (Pure Rust L3)") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                statusPill(
+                                    text: snap.utun_status.active ? "نشط: \(snap.utun_status.ifname)" : "متوقف",
+                                    color: snap.utun_status.active ? .green : (snap.utun_status.last_error.isEmpty ? .gray : .red)
+                                )
+                                Spacer()
+                                Text("MTU \(snap.utun_status.mtu > 0 ? snap.utun_status.mtu : snap.config.utun.mtu)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.secondary)
+                            }
+                            if snap.utun_status.active {
+                                Text("IP: \(snap.utun_status.tunnel_ip) → \(snap.utun_status.peer_ip) • Uplink: \(snap.utun_status.uplink_iface)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.blue)
+                                Text("RX: \(snap.utun_status.packets_rx) pkt • TX: \(snap.utun_status.packets_tx) pkt • DNS: \(snap.utun_status.dns_intercepted) • UDP: \(snap.utun_status.udp_sessions)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.secondary)
+                            } else if !snap.utun_status.last_error.isEmpty {
+                                Text(snap.utun_status.last_error)
+                                    .font(.caption)
+                                    .foregroundColor(.red)
+                            } else {
+                                Text("يمكنك تفعيل نفق utun النقي (Pure Rust) من تبويب المحرك.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
 
                     Section("حالة حظر IPv6 الفعلية على النواة") {
@@ -517,6 +570,27 @@ struct ContentView: View {
                         Toggle("عزل أجهزة نقطة الاتصال", isOn: cfgBinding.proxy.client_isolation)
                         Toggle("حظر QUIC (UDP 443)", isOn: cfgBinding.proxy.block_quic_udp443)
                         Toggle("حظر التحديثات التلقائية (Metered)", isOn: cfgBinding.proxy.block_metered_updates)
+                    }
+
+                    Section("نفق النواة utun (Pure Rust)") {
+                        Toggle("تفعيل نفق utun النقي (L3)", isOn: cfgBinding.utun.enabled)
+                        Toggle("التقاط المسار الافتراضي (Split Routes)", isOn: cfgBinding.utun.capture_default_route)
+                        Toggle("اعتراض DNS عبر النفق إلى Smart DNS", isOn: cfgBinding.utun.intercept_dns)
+                        Toggle("تمرير UDP عبر واجهة Uplink", isOn: cfgBinding.utun.relay_udp)
+                        Toggle("إسقاط IPv6 داخل النفق", isOn: cfgBinding.utun.drop_ipv6_in_tunnel)
+                        HStack {
+                            Text("عنوان النفق")
+                            Spacer()
+                            TextField("198.18.0.1", text: cfgBinding.utun.tunnel_ip)
+                                .multilineTextAlignment(.trailing)
+                                .font(.caption.monospaced())
+                        }
+                        Picker("حجم الحزمة (MTU)", selection: cfgBinding.utun.mtu) {
+                            Text("1280").tag(UInt16(1280))
+                            Text("1380").tag(UInt16(1380))
+                            Text("1420 (افتراضي)").tag(UInt16(1420))
+                            Text("1500").tag(UInt16(1500))
+                        }
                     }
 
                     Section("Anti-DPI ومحرك التشويش") {

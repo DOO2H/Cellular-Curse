@@ -114,6 +114,10 @@ mod ffi {
             ifname_len: usize,
             err_out: *mut i32,
         ) -> i32;
+        fn np_fd_set_nonblocking(fd: i32, nonblocking: i32, err_out: *mut i32) -> i32;
+        fn np_utun_read(fd: i32, buf: *mut u8, len: usize, err_out: *mut i32) -> i32;
+        fn np_utun_write(fd: i32, buf: *const u8, len: usize, err_out: *mut i32) -> i32;
+        fn np_close_fd(fd: i32) -> i32;
         fn np_set_tcp_maxseg(fd: i32, mss: i32, err_out: *mut i32) -> i32;
         fn np_set_iface_ipv6_disabled(
             ifname: *const c_char,
@@ -486,6 +490,30 @@ mod ffi {
         }
     }
 
+    pub fn fd_set_nonblocking(fd: i32, nonblocking: bool) -> Result<(), i32> {
+        let mut err: i32 = 0;
+        let ok = unsafe { np_fd_set_nonblocking(fd, if nonblocking { 1 } else { 0 }, &mut err) };
+        if ok != 0 { Ok(()) } else { Err(err) }
+    }
+
+    pub fn utun_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+        let mut err: i32 = 0;
+        let n = unsafe { np_utun_read(fd, buf.as_mut_ptr(), buf.len(), &mut err) };
+        if n >= 0 { Ok(n as usize) } else { Err(err) }
+    }
+
+    pub fn utun_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
+        let mut err: i32 = 0;
+        let n = unsafe { np_utun_write(fd, buf.as_ptr(), buf.len(), &mut err) };
+        if n >= 0 { Ok(n as usize) } else { Err(err) }
+    }
+
+    pub fn close_fd(fd: i32) {
+        unsafe {
+            let _ = np_close_fd(fd);
+        }
+    }
+
     pub fn set_tcp_maxseg(fd: i32, mss: i32) -> Result<(), i32> {
         let mut err: i32 = 0;
         let ok = unsafe { np_set_tcp_maxseg(fd, mss, &mut err) };
@@ -656,6 +684,20 @@ mod ffi {
         Err(45)
     }
 
+    pub fn fd_set_nonblocking(_fd: i32, _nonblocking: bool) -> Result<(), i32> {
+        Err(45)
+    }
+
+    pub fn utun_read(_fd: i32, _buf: &mut [u8]) -> Result<usize, i32> {
+        Err(45)
+    }
+
+    pub fn utun_write(_fd: i32, _buf: &[u8]) -> Result<usize, i32> {
+        Err(45)
+    }
+
+    pub fn close_fd(_fd: i32) {}
+
     pub fn set_tcp_maxseg(_fd: i32, _mss: i32) -> Result<(), i32> {
         Ok(())
     }
@@ -757,6 +799,22 @@ pub fn pf_natlook_v4(src: SocketAddr, dst: SocketAddr) -> Option<SocketAddr> {
 
 pub fn open_utun() -> Result<(i32, String), i32> {
     ffi::open_utun()
+}
+
+pub fn fd_set_nonblocking(fd: i32, nonblocking: bool) -> Result<(), i32> {
+    ffi::fd_set_nonblocking(fd, nonblocking)
+}
+
+pub fn utun_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    ffi::utun_read(fd, buf)
+}
+
+pub fn utun_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
+    ffi::utun_write(fd, buf)
+}
+
+pub fn close_fd(fd: i32) {
+    ffi::close_fd(fd);
 }
 
 pub fn set_tcp_maxseg(fd: i32, mss: i32) -> Result<(), i32> {

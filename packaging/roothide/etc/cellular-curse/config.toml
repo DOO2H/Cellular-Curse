@@ -81,3 +81,13 @@ api_bind_addr = "127.0.0.1"
 api_port = 8899
 allow_lan_dashboard = false
 lan_password = ""
+
+[utun]
+enabled = false
+tunnel_ip = "198.18.0.1"
+peer_ip = "198.18.0.2"
+mtu = 1420
+capture_default_route = false
+intercept_dns = true
+relay_udp = true
+drop_ipv6_in_tunnel = false

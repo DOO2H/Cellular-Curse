@@ -14,7 +14,10 @@ use cellular_curse_core::obfuscation::{self, ObfuscationConfig, ObfuscationProfi
 use cellular_curse_core::pf;
 use cellular_curse_core::shaper::{sample_jitter_ms, FastRng, TokenBucket};
 use cellular_curse_core::speedtest;
-use cellular_curse_core::state::{now_unix_secs, GatewayStatus, Ipv6EnforcementStatus, RuntimeState};
+use cellular_curse_core::state::{
+    now_unix_secs, GatewayStatus, Ipv6EnforcementStatus, RuntimeState, UtunStatus,
+};
+use cellular_curse_core::utun::{self, UtunFingerprint, UtunHandle};
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
@@ -32,6 +35,7 @@ struct AppContext {
     state: RwLock<RuntimeState>,
     geo: GeoDb,
     caps: RwLock<CapabilityReport>,
+    utun_handle: tokio::sync::Mutex<Option<UtunHandle>>,
 }
 
 fn fmt_rate_ar(bps: Option<u64>) -> String {
@@ -206,6 +210,7 @@ async fn main() {
         state: RwLock::new(initial_state),
         geo: GeoDb::new(),
         caps: RwLock::new(caps.clone()),
+        utun_handle: tokio::sync::Mutex::new(None),
     });
 
     {
@@ -263,6 +268,37 @@ async fn main() {
         }
     }
 
+    // Reconcile Pure Rust utun tunnel at startup + periodic metrics sync
+    reconcile_utun(&ctx, &cfg, &caps).await;
+    {
+        let ctx_utun = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(2)).await;
+                let maybe_status = {
+                    let guard = ctx_utun.utun_handle.lock().await;
+                    guard.as_ref().map(|h| h.status())
+                };
+                if let Some(us) = maybe_status {
+                    let mut st = ctx_utun.state.write().await;
+                    st.utun_status = us.clone();
+                    st.set_gateway(GatewayStatus {
+                        id: "utun".to_string(),
+                        name: "نفق النواة utun (Pure Rust)".to_string(),
+                        bind_addr: format!("{} ({})", us.ifname, us.tunnel_ip),
+                        protocol: format!("L3/MTU {}", us.mtu),
+                        active: us.active,
+                        detail: format!(
+                            "Uplink: {} | RX: {} pkt | TX: {} pkt | DNS: {} | UDP: {}",
+                            us.uplink_iface, us.packets_rx, us.packets_tx, us.dns_intercepted, us.udp_sessions
+                        ),
+                        connections_served: us.packets_rx,
+                    });
+                }
+            }
+        });
+    }
+
     // Dead-Man's Switch watchdog
     {
         let ctx_dm = Arc::clone(&ctx);
@@ -289,6 +325,7 @@ async fn main() {
                         let c = ctx_dm.caps.read().await.clone();
                         let _ = dns::flush_dns_cache();
                         let rt = apply_darwin_runtime_state(&prev, &c);
+                        reconcile_utun(&ctx_dm, &prev, &c).await;
                         let (pf_ok, pf_anchor, msg) = if prev.safe_standby {
                             (false, String::new(), pf::flush_pf_anchor())
                         } else {
@@ -674,9 +711,113 @@ async fn main() {
     let mut off_cfg = CellularCurseConfig::default();
     off_cfg.safe_standby = true;
     let exit_caps = ctx.caps.read().await.clone();
+    reconcile_utun(&ctx, &off_cfg, &exit_caps).await;
     let _ = apply_darwin_runtime_state(&off_cfg, &exit_caps);
     let _ = pf::flush_pf_anchor();
     let _ = darwin::keep_awake_set(false);
+}
+
+async fn reconcile_utun(ctx: &Arc<AppContext>, cfg: &CellularCurseConfig, caps: &CapabilityReport) {
+    let uplink = resolve_uplink_name(cfg, caps).to_string();
+    let desired = UtunFingerprint::from_cfg(cfg, &uplink);
+    let mut guard = ctx.utun_handle.lock().await;
+
+    if !desired.enabled {
+        if let Some(mut handle) = guard.take() {
+            let old_if = handle.ifname.clone();
+            handle.stop();
+            let mut st = ctx.state.write().await;
+            st.utun_status = UtunStatus::default();
+            st.set_gateway(GatewayStatus {
+                id: "utun".to_string(),
+                name: "نفق النواة utun (Pure Rust)".to_string(),
+                bind_addr: "متوقف".to_string(),
+                protocol: "L3/utun".to_string(),
+                active: false,
+                detail: "النفق متوقف (يمكن تفعيله من تبويب المحرك)".to_string(),
+                connections_served: 0,
+            });
+            st.push_log(
+                "info",
+                "utun",
+                &old_if,
+                "تم إيقاف نفق utun بنجاح",
+                "تم إغلاق الواجهة واستعادة المسارات بأمان دون أثر متبقٍ.",
+            );
+        } else {
+            let mut st = ctx.state.write().await;
+            st.utun_status = UtunStatus::default();
+            st.set_gateway(GatewayStatus {
+                id: "utun".to_string(),
+                name: "نفق النواة utun (Pure Rust)".to_string(),
+                bind_addr: "متوقف".to_string(),
+                protocol: "L3/utun".to_string(),
+                active: false,
+                detail: "النفق غير مفعّل حالياً".to_string(),
+                connections_served: 0,
+            });
+        }
+        return;
+    }
+
+    if let Some(existing) = guard.as_ref() {
+        if existing.fingerprint == desired {
+            let us = existing.status();
+            ctx.state.write().await.utun_status = us;
+            return;
+        }
+    }
+
+    if let Some(mut old) = guard.take() {
+        old.stop();
+    }
+
+    match utun::start_utun_tunnel(cfg, &uplink) {
+        Ok(handle) => {
+            let us = handle.status();
+            let detail = format!(
+                "واجهة {} | {} -> {} | MTU {} | Uplink: {}",
+                us.ifname, us.tunnel_ip, us.peer_ip, us.mtu, us.uplink_iface
+            );
+            *guard = Some(handle);
+            drop(guard);
+            let mut st = ctx.state.write().await;
+            st.utun_status = us.clone();
+            st.set_gateway(GatewayStatus {
+                id: "utun".to_string(),
+                name: "نفق النواة utun (Pure Rust)".to_string(),
+                bind_addr: format!("{} ({})", us.ifname, us.tunnel_ip),
+                protocol: format!("L3/MTU {}", us.mtu),
+                active: true,
+                detail: detail.clone(),
+                connections_served: 0,
+            });
+            st.push_log("info", "utun", &us.ifname, "تم تشغيل نفق utun (Pure Rust)", detail);
+        }
+        Err(err) => {
+            drop(guard);
+            let mut st = ctx.state.write().await;
+            st.utun_status = UtunStatus {
+                active: false,
+                tunnel_ip: cfg.utun.tunnel_ip.clone(),
+                peer_ip: cfg.utun.peer_ip.clone(),
+                mtu: cfg.utun.mtu,
+                uplink_iface: uplink,
+                last_error: err.clone(),
+                ..UtunStatus::default()
+            };
+            st.set_gateway(GatewayStatus {
+                id: "utun".to_string(),
+                name: "نفق النواة utun (Pure Rust)".to_string(),
+                bind_addr: "فشل التفعيل".to_string(),
+                protocol: "L3/utun".to_string(),
+                active: false,
+                detail: err.clone(),
+                connections_served: 0,
+            });
+            st.push_log("error", "utun", "utun", "تعذر تشغيل نفق utun", err);
+        }
+    }
 }
 
 fn resolve_uplink_name<'a>(cfg: &'a CellularCurseConfig, caps: &'a CapabilityReport) -> &'a str {
@@ -2179,6 +2320,7 @@ async fn handle_api_client(
                 let _ = dns::flush_dns_cache();
                 let caps = ctx.caps.read().await.clone();
                 let rt = apply_darwin_runtime_state(&new_cfg, &caps);
+                reconcile_utun(&ctx, &new_cfg, &caps).await;
                 let nat64 = caps.nat64_v6_found && !caps.nat64_v4_found;
                 let (pf_ok, pf_anchor, pf_msg) = if new_cfg.safe_standby {
                     (false, String::new(), pf::flush_pf_anchor())
@@ -2285,6 +2427,7 @@ async fn handle_api_client(
             let _ = dns::flush_dns_cache();
             let caps = ctx.caps.read().await.clone();
             let rt = apply_darwin_runtime_state(&def, &caps);
+            reconcile_utun(&ctx, &def, &caps).await;
             *ctx.config.write().await = def.clone();
             let msg = pf::flush_pf_anchor();
             let mut st = ctx.state.write().await;
@@ -2587,6 +2730,7 @@ async fn handle_api_client(
 
                         let caps = ctx.caps.read().await.clone();
                         let rt = apply_darwin_runtime_state(&new_cfg, &caps);
+                        reconcile_utun(&ctx, &new_cfg, &caps).await;
                         let nat64 = caps.nat64_v6_found && !caps.nat64_v4_found;
                         let (pf_ok, pf_anchor, pf_msg) = if new_cfg.safe_standby {
                             (false, String::new(), pf::flush_pf_anchor())

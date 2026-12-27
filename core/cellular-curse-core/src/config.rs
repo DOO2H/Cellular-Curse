@@ -327,6 +327,34 @@ impl Default for DnsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct UtunConfig {
+    pub enabled: bool,
+    pub tunnel_ip: String,
+    pub peer_ip: String,
+    pub mtu: u16,
+    pub capture_default_route: bool,
+    pub intercept_dns: bool,
+    pub relay_udp: bool,
+    pub drop_ipv6_in_tunnel: bool,
+}
+
+impl Default for UtunConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tunnel_ip: "198.18.0.1".to_string(),
+            peer_ip: "198.18.0.2".to_string(),
+            mtu: 1420,
+            capture_default_route: false,
+            intercept_dns: true,
+            relay_udp: true,
+            drop_ipv6_in_tunnel: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiConfig {
     pub api_bind_addr: String,
     pub api_port: u16,
@@ -357,6 +385,7 @@ pub struct CellularCurseConfig {
     pub ipv6: Ipv6Config,
     pub performance: PerformanceConfig,
     pub dns: DnsConfig,
+    pub utun: UtunConfig,
     pub ui: UiConfig,
     pub rules: HashMap<String, HostRule>,
     pub device_policies: HashMap<String, DevicePolicy>,
@@ -375,6 +404,7 @@ impl Default for CellularCurseConfig {
             ipv6: Ipv6Config::default(),
             performance: PerformanceConfig::default(),
             dns: DnsConfig::default(),
+            utun: UtunConfig::default(),
             ui: UiConfig::default(),
             rules: HashMap::new(),
             device_policies: HashMap::new(),
@@ -605,6 +635,13 @@ impl CellularCurseConfig {
             }
         }
         self.device_policies.retain(|_, p| !p.is_empty());
+        self.utun.mtu = self.utun.mtu.clamp(576, 9000);
+        if self.utun.tunnel_ip.trim().is_empty() {
+            self.utun.tunnel_ip = "198.18.0.1".to_string();
+        }
+        if self.utun.peer_ip.trim().is_empty() {
+            self.utun.peer_ip = "198.18.0.2".to_string();
+        }
     }
 
     pub fn match_rule(&self, host: &str, ip: &str) -> Option<HostRule> {
@@ -704,6 +741,20 @@ impl CellularCurseConfig {
                 severity: "warning".to_string(),
                 code: "FAKE_TTL_TOO_LOW".to_string(),
                 message: "قيمة Fake TTL أقل من 2 قد تسقط قبل الوصول لجهاز الفحص.".to_string(),
+            });
+        }
+        if self.utun.enabled && self.safe_standby {
+            warnings.push(LintWarning {
+                severity: "warning".to_string(),
+                code: "UTUN_WITH_SAFE_STANDBY".to_string(),
+                message: "نفق utun مفعّل لكن وضع الاستعداد الآمن (Safe-Standby) يوقفه مؤقتاً؛ عطّل Safe-Standby لتشغيل النفق.".to_string(),
+            });
+        }
+        if self.utun.enabled && self.utun.capture_default_route && self.proxy.strict_proxy_enabled {
+            warnings.push(LintWarning {
+                severity: "warning".to_string(),
+                code: "UTUN_ROUTE_CONFLICT".to_string(),
+                message: "تفعيل التقاط المسار الافتراضي لـ utun مع البروكسي الإجباري PF قد يزيد الكمون؛ يُنصح بالاكتفاء بأحدهما للاستخدام اليومي.".to_string(),
             });
         }
         warnings

@@ -115,6 +115,26 @@ pub struct Ipv6EnforcementStatus {
     pub summary_ar: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UtunStatus {
+    pub active: bool,
+    pub ifname: String,
+    pub tunnel_ip: String,
+    pub peer_ip: String,
+    pub mtu: u16,
+    pub uplink_iface: String,
+    pub routes_installed: bool,
+    pub packets_rx: u64,
+    pub packets_tx: u64,
+    pub bytes_rx: u64,
+    pub bytes_tx: u64,
+    pub dns_intercepted: u64,
+    pub icmp_replied: u64,
+    pub ipv6_dropped: u64,
+    pub udp_sessions: usize,
+    pub last_error: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
     pub version: String,
@@ -137,6 +157,8 @@ pub struct DaemonSnapshot {
     pub last_speedtest: Option<SpeedTriggerReport>,
     #[serde(default)]
     pub ipv6_status: Ipv6EnforcementStatus,
+    #[serde(default)]
+    pub utun_status: UtunStatus,
 }
 
 pub struct RuntimeState {
@@ -158,6 +180,7 @@ pub struct RuntimeState {
     pub error_log_count: u64,
     pub last_speedtest: Option<SpeedTriggerReport>,
     pub ipv6_status: Ipv6EnforcementStatus,
+    pub utun_status: UtunStatus,
 }
 
 impl RuntimeState {
@@ -181,6 +204,7 @@ impl RuntimeState {
             error_log_count: 0,
             last_speedtest: None,
             ipv6_status: Ipv6EnforcementStatus::default(),
+            utun_status: UtunStatus::default(),
         }
     }
 
@@ -559,7 +583,7 @@ impl RuntimeState {
         let active_connections = self.connections.values().filter(|c| c.active).count();
         let nat64 = caps.nat64_v6_found && !caps.nat64_v4_found;
 
-        let gw_order = ["transparent", "http", "socks5", "dns", "api", "pf", "uplink"];
+        let gw_order = ["utun", "transparent", "http", "socks5", "dns", "api", "pf", "uplink"];
         let mut gateways: Vec<GatewayStatus> = self.gateways.values().cloned().collect();
         gateways.sort_by_key(|g| {
             gw_order
@@ -590,6 +614,7 @@ impl RuntimeState {
             error_log_count: self.error_log_count,
             last_speedtest: self.last_speedtest.clone(),
             ipv6_status: self.ipv6_status.clone(),
+            utun_status: self.utun_status.clone(),
         }
     }
 }

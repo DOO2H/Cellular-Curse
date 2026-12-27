@@ -87,7 +87,7 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
 <div class="wrap">
   <div class="topbar">
     <div class="brand">
-      <h1>⚡ Cellular Curse <span class="pill info" id="verBadge">v2.0.0</span></h1>
+      <h1>⚡ Cellular Curse <span class="pill info" id="verBadge">v2.1.0</span></h1>
       <div class="sub" id="sysInfo">جارٍ الاتصال بمحرك Cellular Curse المحلي...</div>
     </div>
     <div class="top-actions">
@@ -235,6 +235,18 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
         <div class="row"><label>حظر QUIC (UDP 443) لإجبار TCP/Anti-DPI</label><input type="checkbox" id="block_quic_udp443"></div>
         <div class="row"><label>حظر تحديثات النظام والألعاب (Metered)</label><input type="checkbox" id="block_metered_updates"></div>
         <div class="row"><label>منافذ البروكسي</label><span class="mono sub" id="proxyPorts">HTTP:10808 | SOCKS5:10809</span></div>
+      </div>
+
+      <div class="card">
+        <h2>1ب) نفق النواة utun (Pure Rust L3) <span class="pill warn" id="utunBadge">متوقف</span></h2>
+        <div class="row"><label>تفعيل نفق utun النقي<div class="sub">واجهة L3 بـ Pure Rust بدون أي crates خارجية أو حلقات توجيه</div></label><input type="checkbox" id="utun_enabled"></div>
+        <div class="row"><label>عنوان النفق / القرين</label><div style="display:flex;gap:6px"><input type="text" id="utun_ip" style="width:105px"><input type="text" id="utun_peer" style="width:105px"></div></div>
+        <div class="row"><label>حجم الحزمة (MTU)</label><input type="number" id="utun_mtu" min="576" max="9000" style="width:90px"></div>
+        <div class="row"><label>التقاط المسار الافتراضي (Split 0.0.0.0/1 + 128.0.0.0/1)</label><input type="checkbox" id="utun_capture_route"></div>
+        <div class="row"><label>اعتراض DNS عبر النفق إلى Smart DNS</label><input type="checkbox" id="utun_intercept_dns"></div>
+        <div class="row"><label>تمرير UDP المرتبط بواجهة Uplink</label><input type="checkbox" id="utun_relay_udp"></div>
+        <div class="row"><label>إسقاط حزم IPv6 داخل النفق</label><input type="checkbox" id="utun_drop_v6"></div>
+        <div class="row"><label>إحصاءات النفق الحية</label><span class="mono sub" id="utunStats">—</span></div>
       </div>
 
       <div class="card">
@@ -395,6 +407,15 @@ function hydrateForm(cfg){
   document.getElementById('block_quic_udp443').checked=!!cfg.proxy.block_quic_udp443;
   document.getElementById('block_metered_updates').checked=!!cfg.proxy.block_metered_updates;
   document.getElementById('proxyPorts').textContent=`TP:${cfg.proxy.transparent_port} | HTTP:${cfg.proxy.http_proxy_port} | SOCKS5:${cfg.proxy.socks5_port} | DNS:${cfg.dns.listen_port}`;
+  const ut=cfg.utun||{enabled:false,tunnel_ip:'198.18.0.1',peer_ip:'198.18.0.2',mtu:1420,capture_default_route:false,intercept_dns:true,relay_udp:true,drop_ipv6_in_tunnel:false};
+  document.getElementById('utun_enabled').checked=!!ut.enabled;
+  document.getElementById('utun_ip').value=ut.tunnel_ip||'198.18.0.1';
+  document.getElementById('utun_peer').value=ut.peer_ip||'198.18.0.2';
+  document.getElementById('utun_mtu').value=ut.mtu||1420;
+  document.getElementById('utun_capture_route').checked=!!ut.capture_default_route;
+  document.getElementById('utun_intercept_dns').checked=!!ut.intercept_dns;
+  document.getElementById('utun_relay_udp').checked=!!ut.relay_udp;
+  document.getElementById('utun_drop_v6').checked=!!ut.drop_ipv6_in_tunnel;
   document.getElementById('dpi_iphone').checked=!!cfg.antidpi.enabled_iphone;
   document.getElementById('dpi_clients').checked=!!cfg.antidpi.enabled_clients;
   document.getElementById('dpi_mode').value=cfg.antidpi.mode;
@@ -615,7 +636,12 @@ async function refresh(syncForm=false){
     const d=await api('/api/status');
     lastSnap=d;
     if(!currentCfg||syncForm){currentCfg=d.config;hydrateForm(currentCfg);}
-    document.getElementById('verBadge').textContent='v'+(d.version||'2.0.0');
+    document.getElementById('verBadge').textContent='v'+(d.version||'2.1.0');
+    const us=d.utun_status||{};
+    const ub=document.getElementById('utunBadge');
+    if(ub){ub.className='pill '+(us.active?'ok':(us.last_error?'danger':'warn'));ub.textContent=us.active?(us.ifname||'نشط'):(us.last_error?'خطأ':'متوقف');}
+    const ust=document.getElementById('utunStats');
+    if(ust){ust.textContent=us.active?`${us.ifname} (${us.tunnel_ip}) • RX:${us.packets_rx||0} TX:${us.packets_tx||0} DNS:${us.dns_intercepted||0} UDP:${us.udp_sessions||0}`:(us.last_error||'متوقف');}
     document.getElementById('sysInfo').textContent=`${d.capabilities.hw_machine||d.capabilities.target_os} • Uplink: ${d.capabilities.detected_uplink} • ${d.last_pf_message}`;
     const b=document.getElementById('statusBadge');
     if(d.config.safe_standby){b.className='pill warn';b.textContent='Safe-Standby';}else{b.className='pill ok';b.textContent='نشط (Active)';}
@@ -669,6 +695,16 @@ async function applyConfig(){
   currentCfg.proxy.client_isolation=document.getElementById('client_isolation').checked;
   currentCfg.proxy.block_quic_udp443=document.getElementById('block_quic_udp443').checked;
   currentCfg.proxy.block_metered_updates=document.getElementById('block_metered_updates').checked;
+  currentCfg.utun={
+    enabled:document.getElementById('utun_enabled').checked,
+    tunnel_ip:document.getElementById('utun_ip').value.trim()||'198.18.0.1',
+    peer_ip:document.getElementById('utun_peer').value.trim()||'198.18.0.2',
+    mtu:parseInt(document.getElementById('utun_mtu').value||'1420',10),
+    capture_default_route:document.getElementById('utun_capture_route').checked,
+    intercept_dns:document.getElementById('utun_intercept_dns').checked,
+    relay_udp:document.getElementById('utun_relay_udp').checked,
+    drop_ipv6_in_tunnel:document.getElementById('utun_drop_v6').checked
+  };
   currentCfg.antidpi.enabled_iphone=document.getElementById('dpi_iphone').checked;
   currentCfg.antidpi.enabled_clients=document.getElementById('dpi_clients').checked;
   currentCfg.antidpi.mode=document.getElementById('dpi_mode').value;

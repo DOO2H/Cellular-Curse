@@ -1167,3 +1167,81 @@ int32_t np_pf_natlook_v4(
     *orig_port_be_out = nl.rdxport.port;
     return 1;
 }
+
+int32_t np_fd_set_nonblocking(int32_t fd, int32_t nonblocking, int32_t *err_out) {
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    if (fd < 0) {
+        if (err_out != NULL) {
+            *err_out = EBADF;
+        }
+        return 0;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return 0;
+    }
+    if (nonblocking != 0) {
+        flags |= O_NONBLOCK;
+    } else {
+        flags &= ~O_NONBLOCK;
+    }
+    if (fcntl(fd, F_SETFL, flags) < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+int32_t np_utun_read(int32_t fd, uint8_t *buf, size_t len, int32_t *err_out) {
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    if (fd < 0 || buf == NULL || len == 0) {
+        if (err_out != NULL) {
+            *err_out = EINVAL;
+        }
+        return -1;
+    }
+    ssize_t n = read(fd, buf, len);
+    if (n < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return -1;
+    }
+    return (int32_t)n;
+}
+
+int32_t np_utun_write(int32_t fd, const uint8_t *buf, size_t len, int32_t *err_out) {
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    if (fd < 0 || buf == NULL || len == 0) {
+        if (err_out != NULL) {
+            *err_out = EINVAL;
+        }
+        return -1;
+    }
+    ssize_t n = write(fd, buf, len);
+    if (n < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return -1;
+    }
+    return (int32_t)n;
+}
+
+int32_t np_close_fd(int32_t fd) {
+    if (fd < 0) {
+        return 1;
+    }
+    return close(fd) == 0 ? 1 : 0;
+}

@@ -86,6 +86,17 @@ pub fn generate_anchor_rules_with_gateway(
         ));
     }
 
+    // 1b. Keep Pure Rust utun tunnel IP free from PF filter interference/loops
+    if cfg.utun.enabled {
+        let tun_ip = if cfg.utun.tunnel_ip.trim().is_empty() {
+            "198.18.0.1"
+        } else {
+            cfg.utun.tunnel_ip.trim()
+        };
+        lines.push(format!("pass quick inet from {tun_ip} to any"));
+        lines.push(format!("pass quick inet from any to {tun_ip}"));
+    }
+
     // 2. Client isolation on hotspot subnet (allow gateway first)
     if cfg.proxy.client_isolation {
         lines.push(format!(
