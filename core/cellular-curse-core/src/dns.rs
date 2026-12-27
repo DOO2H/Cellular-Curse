@@ -1,14 +1,13 @@
 use crate::config::{DnsConfig, DnsUpstreamMode, CellularCurseConfig};
+use crate::darwin;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(feature = "encrypted-dns")]
-use crate::darwin;
-#[cfg(feature = "encrypted-dns")]
 use std::sync::OnceLock;
-#[cfg(all(unix, feature = "encrypted-dns"))]
-use std::os::fd::AsRawFd;
 #[cfg(feature = "encrypted-dns")]
 use tokio::net::TcpSocket;
 
@@ -383,7 +382,7 @@ async fn forward_dot(query: &[u8], server_addr: &str, sni: &str) -> Option<Vec<u
         tokio_rustls::rustls::pki_types::ServerName::try_from(server_name_str.to_string()).ok()?;
 
     let io_future = async {
-        let uplink_if = darwin::probe_capabilities().detected_uplink;
+        let uplink_if = darwin::cached_uplink_iface();
         let tcp = match connect_dns_tcp_bound(server_addr.trim(), &uplink_if).await {
             Some(s) => s,
             None => {
@@ -435,7 +434,7 @@ async fn forward_doh(query: &[u8], doh_url: &str, doh_sni: &str) -> Option<Vec<u
     };
 
     let io_future = async {
-        let uplink_if = darwin::probe_capabilities().detected_uplink;
+        let uplink_if = darwin::cached_uplink_iface();
         let tcp = match connect_dns_tcp_bound(&dial_addr, &uplink_if).await {
             Some(s) => s,
             None => {
@@ -607,6 +606,26 @@ pub async fn run_smart_dns_server(
             }
 
             let is_client_peer = !peer.ip().is_loopback();
+
+            // Respond to WPAD auto-discovery queries from hotspot clients with the hotspot gateway IPv4
+            if is_client_peer
+                && q.qtype == 1
+                && (q.qname == "wpad" || q.qname == "wpad.local" || q.qname == "wpad.lan")
+            {
+                let hs_if = if cfg_now.proxy.hotspot_interface.trim().is_empty() {
+                    "bridge100"
+                } else {
+                    cfg_now.proxy.hotspot_interface.trim()
+                };
+                let gw_ip = darwin::interface_ipv4_addr(hs_if)
+                    .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                    .unwrap_or_else(|| Ipv4Addr::new(172, 20, 10, 1));
+                if let Some(resp) = build_a_record_response(&query, gw_ip) {
+                    let _ = sock_clone.send_to(&resp, peer).await;
+                    return;
+                }
+            }
+
             let peer_blocks_v6 = cfg_now.ipv6.strip_aaaa_globally
                 || (is_client_peer && cfg_now.effective_block_clients_ipv6())
                 || (!is_client_peer && !cfg_now.ipv6.iphone_ipv6_enabled && !cfg_now.safe_standby);
@@ -679,16 +698,34 @@ pub async fn run_smart_dns_server(
     }
 }
 
-async fn forward_udp(query: &[u8], upstream: &str) -> Option<Vec<u8>> {
+async fn forward_udp_once(query: &[u8], upstream: &str, uplink_if: Option<&str>) -> Option<Vec<u8>> {
     let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    #[cfg(unix)]
+    if let Some(ifname) = uplink_if {
+        if !ifname.is_empty() && ifname != "lo0" {
+            let _ = darwin::bind_socket_if(sock.as_raw_fd(), false, ifname);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = uplink_if;
     sock.send_to(query, upstream).await.ok()?;
     let mut resp = vec![0u8; 4096];
-    let recv = tokio::time::timeout(Duration::from_millis(2500), sock.recv_from(&mut resp)).await;
+    let recv = tokio::time::timeout(Duration::from_millis(2000), sock.recv_from(&mut resp)).await;
     if let Ok(Ok((n, _))) = recv {
         resp.truncate(n);
         return Some(resp);
     }
     None
+}
+
+async fn forward_udp(query: &[u8], upstream: &str) -> Option<Vec<u8>> {
+    let uplink = darwin::cached_uplink_iface();
+    if !uplink.is_empty() && uplink != "lo0" {
+        if let Some(r) = forward_udp_once(query, upstream, Some(&uplink)).await {
+            return Some(r);
+        }
+    }
+    forward_udp_once(query, upstream, None).await
 }
 
 

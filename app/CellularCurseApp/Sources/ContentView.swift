@@ -190,7 +190,7 @@ struct ContentView: View {
                                 Text("IP: \(snap.utun_status.tunnel_ip) → \(snap.utun_status.peer_ip) • Uplink: \(snap.utun_status.uplink_iface)")
                                     .font(.caption2.monospaced())
                                     .foregroundColor(.blue)
-                                Text("RX: \(snap.utun_status.packets_rx) pkt • TX: \(snap.utun_status.packets_tx) pkt • DNS: \(snap.utun_status.dns_intercepted) • UDP: \(snap.utun_status.udp_sessions)")
+                                Text("RX: \(snap.utun_status.packets_rx) pkt • TX: \(snap.utun_status.packets_tx) pkt • DNS: \(snap.utun_status.dns_intercepted) • TCP: \(snap.utun_status.tcp_sessions) • UDP: \(snap.utun_status.udp_sessions)")
                                     .font(.caption2.monospaced())
                                     .foregroundColor(.secondary)
                             } else if !snap.utun_status.last_error.isEmpty {

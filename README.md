@@ -1,4 +1,12 @@
-# Cellular Curse v2.1.0 (iOS RootHide & Rootless)
+# Cellular Curse v2.2.0 (iOS RootHide & Rootless)
+
+## أبرز ما هو جديد في الإصدار v2.2.0
+- **إصلاح جذري لانقطاع الإنترنت على الآيفون (`os error 51` / NAT64):** اكتشاف ذكي لواجهة الخروج النشطة (`select_best_uplink`) وتحديث دوري لقدرات الشبكة وNAT64 كل 20 ثانية مع انتقال تلقائي فوري لمترجم النظام (NAT64/DNS64) عند أي خطأ `ENETUNREACH (51)` أو `EHOSTUNREACH (65)`، ومنع تعطيل IPv6 على شرائح IPv6-Only.
+- **مكدس TCP كامل بالـ Pure Rust داخل نفق النواة `utun` (`tun2proxy`):** تمرير فعلي لكل تدفقات TCP من `utun` عبر جسر SOCKS5 المحلي (بدون حلقات توجيه) بجانب ICMP وDNS وUDP مع عدّاد جلسات TCP مباشر في التطبيق ولوحة الويب.
+- **تنظيف اللوق وتسريع Smart DNS:** منع التسجيل المزدوج لحظر الإعلانات الصفرية (`0.0.0.0` / DNS Sinkhole)، واستخدام كاش سريع لواجهة الـ Uplink داخل `dns.rs` وربط استعلامات UDP بواجهة الخروج.
+- **دعم WPAD/PAC تلقائي لأجهزة نقطة الاتصال + فصل `sysctl` عن `pfctl`:** استجابة DNS لـ `wpad`، وإتاحة `/pac` و`/proxy.pac` و`/wpad.dat` لأجهزة نقطة الاتصال بعنوان البوابة الفعلي (`172.20.10.1`)، وتطبيق `sysctl` على النواة دائماً حتى في غياب `pfctl`.
+
+---
 
 محرك شبكة متقدم لنظام iOS (دعم كامل لـ **Dopamine RootHide `iphoneos-arm64e`** و**Rootless `iphoneos-arm64`**) مبني بلغة Rust + Darwin/XNU C Shim + واجهة SwiftUI عربية أصلية ولوحة تحكم ويب مدمجة.
 

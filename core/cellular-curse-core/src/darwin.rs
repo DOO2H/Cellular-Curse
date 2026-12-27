@@ -271,16 +271,7 @@ mod ffi {
         let interfaces = list_interfaces();
         let has_pdp_ip0 = interfaces.iter().any(|i| i.name == "pdp_ip0");
         let has_bridge100 = interfaces.iter().any(|i| i.name == "bridge100");
-        let detected_uplink = if has_pdp_ip0 {
-            "pdp_ip0".to_string()
-        } else if interfaces.iter().any(|i| i.name == "en0") {
-            "en0".to_string()
-        } else {
-            interfaces
-                .first()
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "lo0".to_string())
-        };
+        let detected_uplink = select_best_uplink(&interfaces);
 
         let mut utun = NpUtunProbe::default();
         unsafe { np_probe_utun(&mut utun) };
@@ -309,7 +300,24 @@ mod ffi {
         let mut fw = NpFrameworksProbe::default();
         unsafe { np_probe_frameworks(&mut fw) };
 
-        let (nat64_checked, nat64_v4, nat64_v6, nat64_sample) = detect_nat64();
+        let (mut nat64_checked, mut nat64_v4, mut nat64_v6, mut nat64_sample) = detect_nat64();
+        if (!nat64_v6 || nat64_v4) && interface_is_ipv6_only(&interfaces, &detected_uplink) {
+            nat64_checked = true;
+            nat64_v4 = false;
+            nat64_v6 = true;
+            if nat64_sample.is_empty() {
+                nat64_sample = interfaces
+                    .iter()
+                    .find(|i| {
+                        i.name == detected_uplink
+                            && i.family == "v6"
+                            && !i.address.starts_with("fe80:")
+                            && i.address != "::1"
+                    })
+                    .map(|i| i.address.clone())
+                    .unwrap_or_default();
+            }
+        }
 
         CapabilityReport {
             target_os: std::env::consts::OS.to_string(),
@@ -838,17 +846,96 @@ pub fn sc_apply_system_proxy(
 
 /// Returns the first non-loopback IPv4 address bound to a given interface (e.g. bridge100 -> 172.20.10.1).
 pub fn interface_ipv4_addr(ifname: &str) -> Option<String> {
-    let caps = probe_capabilities();
-    caps.interfaces
+    list_interfaces()
         .into_iter()
         .find(|i| i.name == ifname && i.family == "v4" && !i.address.starts_with("127."))
         .map(|i| i.address)
 }
 
+fn is_usable_interface_addr(i: &InterfaceAddr) -> bool {
+    if i.family == "v4" {
+        !i.address.starts_with("127.") && !i.address.starts_with("169.254.")
+    } else {
+        !i.address.starts_with("fe80:") && i.address != "::1"
+    }
+}
+
+/// Selects the best active outbound uplink interface by inspecting actual usable IPv4/IPv6 addresses.
+pub fn select_best_uplink(interfaces: &[InterfaceAddr]) -> String {
+    if let Some(pdp) = interfaces
+        .iter()
+        .find(|i| i.name.starts_with("pdp_ip") && i.family == "v4" && is_usable_interface_addr(i))
+        .or_else(|| {
+            interfaces
+                .iter()
+                .find(|i| i.name.starts_with("pdp_ip") && is_usable_interface_addr(i))
+        })
+    {
+        return pdp.name.clone();
+    }
+    if let Some(wifi) = interfaces
+        .iter()
+        .find(|i| i.name == "en0" && is_usable_interface_addr(i))
+    {
+        return wifi.name.clone();
+    }
+    if let Some(other) = interfaces.iter().find(|i| {
+        !i.name.starts_with("lo")
+            && !i.name.starts_with("bridge")
+            && !i.name.starts_with("utun")
+            && !i.name.starts_with("awdl")
+            && !i.name.starts_with("llw")
+            && is_usable_interface_addr(i)
+    }) {
+        return other.name.clone();
+    }
+    if interfaces.iter().any(|i| i.name == "pdp_ip0") {
+        return "pdp_ip0".to_string();
+    }
+    if interfaces.iter().any(|i| i.name == "en0") {
+        return "en0".to_string();
+    }
+    "lo0".to_string()
+}
+
+/// Returns true when `ifname` carries a global IPv6 address and no usable IPv4 address (IPv6-only/NAT64).
+pub fn interface_is_ipv6_only(interfaces: &[InterfaceAddr], ifname: &str) -> bool {
+    if ifname.is_empty() || ifname == "lo0" {
+        return false;
+    }
+    let has_v4 = interfaces
+        .iter()
+        .any(|i| i.name == ifname && i.family == "v4" && is_usable_interface_addr(i));
+    let has_global_v6 = interfaces
+        .iter()
+        .any(|i| i.name == ifname && i.family == "v6" && is_usable_interface_addr(i));
+    has_global_v6 && !has_v4
+}
+
+/// Fast cached lookup of the active uplink interface (avoids expensive full framework/utun/pf probing per DNS packet).
+pub fn cached_uplink_iface() -> String {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<(Instant, String)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        let iface = select_best_uplink(&list_interfaces());
+        Mutex::new((Instant::now(), iface))
+    });
+    if let Ok(mut guard) = lock.lock() {
+        if guard.0.elapsed() >= Duration::from_secs(10) {
+            let fresh = select_best_uplink(&list_interfaces());
+            guard.0 = Instant::now();
+            guard.1 = fresh;
+        }
+        return guard.1.clone();
+    }
+    select_best_uplink(&list_interfaces())
+}
+
 /// Returns all non-link-local global IPv6 addresses currently assigned to `ifname`.
 pub fn interface_global_ipv6_addrs(ifname: &str) -> Vec<String> {
-    let caps = probe_capabilities();
-    caps.interfaces
+    list_interfaces()
         .into_iter()
         .filter(|i| {
             i.name == ifname

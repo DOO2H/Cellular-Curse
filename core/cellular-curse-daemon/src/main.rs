@@ -289,11 +289,42 @@ async fn main() {
                         protocol: format!("L3/MTU {}", us.mtu),
                         active: us.active,
                         detail: format!(
-                            "Uplink: {} | RX: {} pkt | TX: {} pkt | DNS: {} | UDP: {}",
-                            us.uplink_iface, us.packets_rx, us.packets_tx, us.dns_intercepted, us.udp_sessions
+                            "Uplink: {} | RX: {} pkt | TX: {} pkt | DNS: {} | TCP: {} | UDP: {}",
+                            us.uplink_iface, us.packets_rx, us.packets_tx, us.dns_intercepted, us.tcp_sessions, us.udp_sessions
                         ),
                         connections_served: us.packets_rx,
                     });
+                }
+            }
+        });
+    }
+
+    // Periodic Darwin network capability & NAT64 refresh (handles Wi-Fi <-> Cellular transitions)
+    {
+        let ctx_caps = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(20)).await;
+                let fresh = tokio::task::spawn_blocking(darwin::probe_capabilities)
+                    .await
+                    .ok();
+                if let Some(new_caps) = fresh {
+                    let (prev_nat64, prev_uplink) = {
+                        let c = ctx_caps.caps.read().await;
+                        (c.nat64_v6_found && !c.nat64_v4_found, c.detected_uplink.clone())
+                    };
+                    let new_nat64 = new_caps.nat64_v6_found && !new_caps.nat64_v4_found;
+                    let uplink_changed = new_caps.detected_uplink != prev_uplink;
+                    *ctx_caps.caps.write().await = new_caps.clone();
+
+                    // Re-apply ND6 safety guard when NAT64 appears or uplink switches so iPhone never stays offline
+                    if (new_nat64 && !prev_nat64) || uplink_changed {
+                        let cfg_now = ctx_caps.config.read().await.clone();
+                        let _ = apply_darwin_runtime_state(&cfg_now, &new_caps);
+                        if uplink_changed && cfg_now.utun.enabled && !cfg_now.safe_standby {
+                            reconcile_utun(&ctx_caps, &cfg_now, &new_caps).await;
+                        }
+                    }
                 }
             }
         });
@@ -520,13 +551,20 @@ async fn main() {
                             tokio::spawn(async move {
                                 c.state.write().await.inc_gateway_conns("http");
                                 if let Err(e) = handle_http_proxy_client(c.clone(), stream, peer).await {
-                                    c.state.write().await.push_log(
-                                        "warn",
-                                        "connection",
-                                        &format!("http:{port}"),
-                                        format!("فشل/رفض اتصال HTTP من {}", peer.ip()),
-                                        e,
-                                    );
+                                    let already_logged = e.starts_with("blocked by")
+                                        || e.starts_with("upstream connect")
+                                        || e.starts_with("dns lookup")
+                                        || e.starts_with("IPv6 blocked")
+                                        || e.starts_with("no addresses resolved");
+                                    if !already_logged {
+                                        c.state.write().await.push_log(
+                                            "warn",
+                                            "connection",
+                                            &format!("http:{port}"),
+                                            format!("فشل/رفض اتصال HTTP من {}", peer.ip()),
+                                            e,
+                                        );
+                                    }
                                 }
                             });
                         }
@@ -860,7 +898,7 @@ fn apply_darwin_runtime_state(cfg: &CellularCurseConfig, caps: &CapabilityReport
         // On iOS cellular, secondary pdp_ip interfaces may also carry IPv6
         if disable_uplink_v6 && uplink.starts_with("pdp_ip") {
             for iface in darwin::list_interfaces() {
-                if iface.name.starts_with("pdp_ip") && iface.name != uplink && iface.family == "inet6" {
+                if iface.name.starts_with("pdp_ip") && iface.name != uplink && (iface.family == "v6" || iface.family == "inet6") {
                     let _ = darwin::set_iface_ipv6_disabled(&iface.name, true);
                 }
             }
@@ -912,7 +950,7 @@ fn apply_darwin_runtime_state(cfg: &CellularCurseConfig, caps: &CapabilityReport
     }
 }
 
-fn build_pac_script(cfg: &CellularCurseConfig) -> String {
+fn build_pac_script(cfg: &CellularCurseConfig, proxy_host: &str) -> String {
     let mut bypass_checks = String::new();
     for d in [
         "dns.adguard-dns.com",
@@ -934,8 +972,13 @@ fn build_pac_script(cfg: &CellularCurseConfig) -> String {
             ));
         }
     }
+    let clean_proxy_host = if proxy_host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        proxy_host.trim()
+    };
     format!(
-        "function FindProxyForURL(url, host) {{\n  if (isPlainHostName(host) || host === \"localhost\" || shExpMatch(host, \"*.local\") || shExpMatch(host, \"127.*\") || shExpMatch(host, \"172.20.10.*\")) return \"DIRECT\";\n{bypass_checks}  return \"PROXY 127.0.0.1:{}; DIRECT\";\n}}\n",
+        "function FindProxyForURL(url, host) {{\n  if (isPlainHostName(host) || host === \"localhost\" || shExpMatch(host, \"*.local\") || shExpMatch(host, \"127.*\") || shExpMatch(host, \"172.20.10.*\")) return \"DIRECT\";\n{bypass_checks}  return \"PROXY {clean_proxy_host}:{}; DIRECT\";\n}}\n",
         cfg.proxy.http_proxy_port
     )
 }
@@ -1150,15 +1193,33 @@ async fn connect_upstream_configured(
         return Err("empty target host".to_string());
     }
 
+    // Outbound uplink NAT64 awareness: even if hotspot clients are isolated to IPv4 on bridge100,
+    // an IPv6-only/NAT64 cellular uplink MUST be allowed to dial synthesized NAT64 IPv6 addresses
+    // unless the user explicitly enabled force_block_ipv6_override.
+    let block_v6_outbound = if bypass {
+        false
+    } else if nat64_detected && !cfg.ipv6.force_block_ipv6_override {
+        false
+    } else if is_client_flow {
+        cfg.effective_block_clients_ipv6()
+    } else {
+        cfg.effective_block_iphone_ipv6(nat64_detected)
+    };
+
     let mut addrs: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, target_port)]
     } else {
-        let include_v6_dns = bypass || !(if is_client_flow {
-            cfg.effective_block_clients_ipv6()
-        } else {
-            cfg.effective_block_iphone_ipv6(nat64_detected)
-        } || cfg.ipv6.strip_aaaa_globally || rule.map(|r| r.strip_aaaa).unwrap_or(false));
-        let prefer_direct = !is_client_flow || target_port == 853 || cfg.proxy.system_proxy_enabled || !include_v6_dns;
+        let include_v6_dns = bypass
+            || (nat64_detected && !cfg.ipv6.force_block_ipv6_override)
+            || !(block_v6_outbound
+                || cfg.ipv6.strip_aaaa_globally
+                || rule.map(|r| r.strip_aaaa).unwrap_or(false));
+        // On NAT64 networks, prefer OS lookup_host first so Darwin synthesizes NAT64 IPv6 records automatically
+        let prefer_direct = !nat64_detected
+            && (!is_client_flow
+                || target_port == 853
+                || cfg.proxy.system_proxy_enabled
+                || !include_v6_dns);
         let mut resolved = Vec::new();
         if prefer_direct {
             let direct_ips = dns::resolve_host_direct(clean_host, &cfg.dns, include_v6_dns).await;
@@ -1174,7 +1235,8 @@ async fn connect_upstream_configured(
                 Ok(Ok(iter)) => resolved.extend(iter),
                 Ok(Err(e)) => {
                     if !prefer_direct {
-                        let direct_ips = dns::resolve_host_direct(clean_host, &cfg.dns, include_v6_dns).await;
+                        let direct_ips =
+                            dns::resolve_host_direct(clean_host, &cfg.dns, include_v6_dns).await;
                         resolved.extend(
                             direct_ips.into_iter().map(|ip| SocketAddr::new(ip, target_port)),
                         );
@@ -1185,7 +1247,8 @@ async fn connect_upstream_configured(
                 }
                 Err(_) => {
                     if !prefer_direct {
-                        let direct_ips = dns::resolve_host_direct(clean_host, &cfg.dns, include_v6_dns).await;
+                        let direct_ips =
+                            dns::resolve_host_direct(clean_host, &cfg.dns, include_v6_dns).await;
                         resolved.extend(
                             direct_ips.into_iter().map(|ip| SocketAddr::new(ip, target_port)),
                         );
@@ -1222,16 +1285,12 @@ async fn connect_upstream_configured(
     }
 
     if !bypass {
-        let block_v6 = if is_client_flow {
-            cfg.effective_block_clients_ipv6()
-        } else {
-            cfg.effective_block_iphone_ipv6(nat64_detected)
-        };
-        let prefer_v4 = cfg.ipv6.strip_aaaa_globally
-            || rule.map(|r| r.strip_aaaa).unwrap_or(false)
-            || block_v6;
+        let prefer_v4 = !nat64_detected
+            && (cfg.ipv6.strip_aaaa_globally
+                || rule.map(|r| r.strip_aaaa).unwrap_or(false)
+                || block_v6_outbound);
 
-        if block_v6 {
+        if block_v6_outbound {
             addrs.retain(|a| a.is_ipv4());
             if addrs.is_empty() {
                 return Err("IPv6 blocked by Cellular Curse policy and no IPv4 address available".to_string());
@@ -1242,17 +1301,20 @@ async fn connect_upstream_configured(
     }
 
     let mut last_err = String::from("upstream connect failed");
-    let bind_passes: Vec<&str> = if cfg.proxy.uplink_interface == "auto" {
-        if detected_uplink.is_empty() || detected_uplink == "lo0" {
-            vec![""]
-        } else {
-            vec!["", detected_uplink]
-        }
-    } else {
+    let utun_routing_active = cfg.utun.enabled && cfg.utun.capture_default_route && !cfg.safe_standby;
+    let bind_passes: Vec<&str> = if cfg.proxy.uplink_interface != "auto" {
         vec![detected_uplink]
+    } else if detected_uplink.is_empty() || detected_uplink == "lo0" {
+        vec![""]
+    } else if utun_routing_active {
+        // Bind outbound sockets to the physical uplink FIRST when utun captures 0.0.0.0/1 + 128.0.0.0/1
+        vec![detected_uplink]
+    } else {
+        vec!["", detected_uplink]
     };
 
-    for uplink_try in bind_passes {
+    let mut saw_unreachable = false;
+    for uplink_try in &bind_passes {
         for &addr in &addrs {
             let is_v6 = addr.is_ipv6();
             let sock = if is_v6 {
@@ -1272,18 +1334,64 @@ async fn connect_upstream_configured(
                 uplink_try,
             );
 
-            match tokio::time::timeout(Duration::from_secs(8), sock.connect(addr)).await {
+            match tokio::time::timeout(Duration::from_secs(7), sock.connect(addr)).await {
                 Ok(Ok(stream)) => {
                     if cfg.performance.tcp_nodelay {
                         let _ = stream.set_nodelay(true);
                     }
                     return Ok(stream);
                 }
-                Ok(Err(e)) => last_err = format!("upstream connect to {addr} failed: {e}"),
+                Ok(Err(e)) => {
+                    if matches!(e.raw_os_error(), Some(51) | Some(65) | Some(49)) {
+                        saw_unreachable = true;
+                    }
+                    last_err = format!("upstream connect to {addr} failed: {e}");
+                }
                 Err(_) => last_err = format!("upstream connect to {addr} timed out"),
             }
         }
     }
+
+    // Automatic NAT64/OS-resolver recovery when direct IPv4 dialing hits ENETUNREACH (51) / EHOSTUNREACH (65)
+    if saw_unreachable && !cfg.ipv6.force_block_ipv6_override {
+        if let Ok(Ok(sys_iter)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            lookup_host((clean_host, target_port)),
+        )
+        .await
+        {
+            for addr in sys_iter {
+                if addr.ip().is_unspecified() || addr.ip().is_loopback() || addrs.contains(&addr) {
+                    continue;
+                }
+                let is_v6 = addr.is_ipv6();
+                let Ok(sock) = (if is_v6 { TcpSocket::new_v6() } else { TcpSocket::new_v4() }) else {
+                    continue;
+                };
+                let fb_uplink = if utun_routing_active && !detected_uplink.is_empty() && detected_uplink != "lo0" {
+                    detected_uplink
+                } else {
+                    ""
+                };
+                #[cfg(unix)]
+                configure_socket_fd_pre_connect(
+                    sock.as_raw_fd(),
+                    is_v6,
+                    cfg,
+                    is_client_flow,
+                    rule,
+                    fb_uplink,
+                );
+                if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(6), sock.connect(addr)).await {
+                    if cfg.performance.tcp_nodelay {
+                        let _ = stream.set_nodelay(true);
+                    }
+                    return Ok(stream);
+                }
+            }
+        }
+    }
+
     Err(last_err)
 }
 
@@ -1405,11 +1513,16 @@ async fn relay_bidirectional(
     {
         Ok(s) => s,
         Err(e) => {
+            let is_sinkhole = e.starts_with("blocked by DNS sinkhole");
             ctx.state.write().await.push_log(
-                "error",
-                "connection",
+                if is_sinkhole { "info" } else { "error" },
+                if is_sinkhole { "dns" } else { "connection" },
                 gateway_label,
-                format!("فشل الاتصال بالوجهة {connect_host}:{target_port}"),
+                if is_sinkhole {
+                    format!("حظر نطاق عبر DNS Sinkhole: {connect_host}")
+                } else {
+                    format!("فشل الاتصال بالوجهة {connect_host}:{target_port}")
+                },
                 format!("العميل {client_ip} | السبب: {e}"),
             );
             return Err(e);
@@ -1952,7 +2065,7 @@ async fn handle_http_proxy_client(
             (target.to_string(), 443)
         };
         let _ = client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CellularCurse/2.0.0\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CellularCurse/2.2.0\r\n\r\n")
             .await;
         relay_bidirectional(
             ctx,
@@ -2232,7 +2345,14 @@ async fn handle_api_client(
         Err(_) => return Ok(()),
     };
 
-    if !peer.ip().is_loopback() {
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let is_public_pac = method == "GET" && matches!(path, "/pac" | "/proxy.pac" | "/wpad.dat");
+
+    if !peer.ip().is_loopback() && !is_public_pac {
         let ui_cfg = ctx.config.read().await.ui.clone();
         if !ui_cfg.allow_lan_dashboard {
             let msg = "{\"error\":\"LAN dashboard is disabled\"}";
@@ -2254,12 +2374,6 @@ async fn handle_api_client(
         }
     }
 
-    let first_line = head.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
-
     let (status, content_type, resp_body) = match (method, path) {
         ("OPTIONS", _) => ("204 No Content", "text/plain", String::new()),
         ("GET", "/") | ("GET", "/index.html") => (
@@ -2267,12 +2381,22 @@ async fn handle_api_client(
             "text/html; charset=utf-8",
             dashboard::DASHBOARD_HTML.to_string(),
         ),
-        ("GET", "/pac") => {
+        ("GET", "/pac") | ("GET", "/proxy.pac") | ("GET", "/wpad.dat") => {
             let cfg = ctx.config.read().await.clone();
+            let proxy_host = if peer.ip().is_loopback() {
+                "127.0.0.1".to_string()
+            } else {
+                let hs_if = if cfg.proxy.hotspot_interface.trim().is_empty() {
+                    "bridge100"
+                } else {
+                    cfg.proxy.hotspot_interface.trim()
+                };
+                darwin::interface_ipv4_addr(hs_if).unwrap_or_else(|| "172.20.10.1".to_string())
+            };
             (
                 "200 OK",
                 "application/x-ns-proxy-autoconfig; charset=utf-8",
-                build_pac_script(&cfg),
+                build_pac_script(&cfg, &proxy_host),
             )
         }
         ("POST", "/api/utun/probe") => match darwin::open_utun() {

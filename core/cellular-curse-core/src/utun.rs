@@ -2,7 +2,8 @@ use crate::config::{detect_jbroot, CellularCurseConfig, UtunConfig};
 use crate::darwin;
 use crate::state::UtunStatus;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -14,9 +15,19 @@ use std::time::{Duration, Instant};
 pub const DARWIN_AF_INET: u32 = 2;
 pub const DARWIN_AF_INET6: u32 = 30;
 const IP_PROTO_ICMP: u8 = 1;
+const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
 const UDP_SESSION_IDLE_SECS: u64 = 45;
+const TCP_SESSION_IDLE_SECS: u64 = 75;
 const MAX_UDP_SESSIONS: usize = 256;
+const MAX_TCP_SESSIONS: usize = 128;
+const TCP_MAX_SEG_PAYLOAD: usize = 1340;
+
+const TCP_FLAG_FIN: u8 = 0x01;
+const TCP_FLAG_SYN: u8 = 0x02;
+const TCP_FLAG_RST: u8 = 0x04;
+const TCP_FLAG_PSH: u8 = 0x08;
+const TCP_FLAG_ACK: u8 = 0x10;
 
 #[derive(Debug, Default)]
 pub struct UtunMetrics {
@@ -29,9 +40,11 @@ pub struct UtunMetrics {
     pub icmp_replied: AtomicU64,
     pub ipv6_dropped: AtomicU64,
     pub udp_sessions: AtomicUsize,
+    pub tcp_sessions: AtomicUsize,
 }
 
 impl UtunMetrics {
+    #[allow(clippy::too_many_arguments)]
     pub fn snapshot(
         &self,
         ifname: &str,
@@ -58,6 +71,7 @@ impl UtunMetrics {
             icmp_replied: self.icmp_replied.load(Ordering::Relaxed),
             ipv6_dropped: self.ipv6_dropped.load(Ordering::Relaxed),
             udp_sessions: self.udp_sessions.load(Ordering::Relaxed),
+            tcp_sessions: self.tcp_sessions.load(Ordering::Relaxed),
             last_error: last_error.to_string(),
         }
     }
@@ -75,6 +89,7 @@ pub struct UtunFingerprint {
     pub drop_ipv6_in_tunnel: bool,
     pub uplink_iface: String,
     pub dns_port: u16,
+    pub socks5_port: u16,
     pub block_quic: bool,
 }
 
@@ -91,6 +106,7 @@ impl UtunFingerprint {
             drop_ipv6_in_tunnel: cfg.utun.drop_ipv6_in_tunnel,
             uplink_iface: uplink_iface.to_string(),
             dns_port: cfg.dns.listen_port,
+            socks5_port: cfg.proxy.socks5_port,
             block_quic: cfg.proxy.block_quic_udp443,
         }
     }
@@ -203,9 +219,33 @@ fn teardown_utun_interface(ifname: &str) {
     }
 }
 
-fn install_split_routes(ifname: &str, peer_ip: &str) -> Result<bool, String> {
+fn install_split_routes(
+    ifname: &str,
+    peer_ip: &str,
+    uplink_iface: &str,
+    hotspot_iface: &str,
+) -> Result<bool, String> {
+    if uplink_iface.is_empty() || uplink_iface == "lo0" {
+        return Err("لا توجد واجهة إنترنت نشطة (Uplink) صالحة لالتقاط المسار الافتراضي بأمان".to_string());
+    }
     let route = find_sys_bin("route")
         .ok_or_else(|| "لم يتم العثور على أداة route لتوجيه المسار الافتراضي عبر utun".to_string())?;
+
+    let hs_if = if hotspot_iface.trim().is_empty() {
+        "bridge100"
+    } else {
+        hotspot_iface.trim()
+    };
+    if let Some(gw) = darwin::interface_ipv4_addr(hs_if) {
+        let parts: Vec<&str> = gw.split('.').collect();
+        if parts.len() == 4 {
+            let subnet = format!("{}.{}.{}.0/24", parts[0], parts[1], parts[2]);
+            let _ = Command::new(&route)
+                .args(["-n", "add", "-net", &subnet, "-interface", hs_if])
+                .output();
+        }
+    }
+
     for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
         let _ = Command::new(&route).args(["-n", "delete", "-net", cidr]).output();
         let out = Command::new(&route)
@@ -238,8 +278,7 @@ fn teardown_split_routes(ifname: &str) {
     }
 }
 
-/// Starts the Pure Rust Darwin `utun` tunnel worker.
-/// Prevents routing loops by binding all relayed outbound sockets directly to `uplink_iface`.
+/// Starts the Pure Rust Darwin `utun` tunnel worker (ICMP + DNS + UDP NAT + TCP tun2proxy).
 pub fn start_utun_tunnel(
     cfg: &CellularCurseConfig,
     uplink_iface: &str,
@@ -259,7 +298,12 @@ pub fn start_utun_tunnel(
     }
 
     let routes_installed = if cfg.utun.capture_default_route {
-        match install_split_routes(&ifname, cfg.utun.peer_ip.trim()) {
+        match install_split_routes(
+            &ifname,
+            cfg.utun.peer_ip.trim(),
+            uplink_iface,
+            &cfg.proxy.hotspot_interface,
+        ) {
             Ok(installed) => installed,
             Err(e) => {
                 teardown_utun_interface(&ifname);
@@ -283,6 +327,7 @@ pub fn start_utun_tunnel(
     let worker_utun_cfg = cfg.utun.clone();
     let worker_dns_enabled = cfg.dns.enabled;
     let worker_dns_port = cfg.dns.listen_port;
+    let worker_socks5_port = cfg.proxy.socks5_port;
     let worker_block_quic = cfg.proxy.block_quic_udp443;
 
     let jh = std::thread::Builder::new()
@@ -299,6 +344,7 @@ pub fn start_utun_tunnel(
                 &worker_uplink,
                 worker_dns_enabled,
                 worker_dns_port,
+                worker_socks5_port,
                 worker_block_quic,
                 &worker_metrics,
                 &worker_stop,
@@ -338,11 +384,110 @@ struct UdpNatSession {
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
-struct UdpFlowKey {
+struct FlowKey {
     client_ip: Ipv4Addr,
     client_port: u16,
     remote_ip: Ipv4Addr,
     remote_port: u16,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum TcpBridgeState {
+    SocksGreeting,
+    SocksConnect,
+    Established,
+    Closing,
+}
+
+struct TcpProxySession {
+    stream: TcpStream,
+    state: TcpBridgeState,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    local_seq: u32,
+    client_ack: u32,
+    hs_buf: Vec<u8>,
+    to_upstream: Vec<u8>,
+    fin_sent: bool,
+    last_active: Instant,
+}
+
+impl TcpProxySession {
+    fn new(
+        stream: TcpStream,
+        use_socks5: bool,
+        key: FlowKey,
+        client_isn: u32,
+        seed: u32,
+    ) -> Self {
+        let state = if use_socks5 {
+            TcpBridgeState::SocksGreeting
+        } else {
+            TcpBridgeState::Established
+        };
+        Self {
+            stream,
+            state,
+            client_ip: key.client_ip,
+            client_port: key.client_port,
+            remote_ip: key.remote_ip,
+            remote_port: key.remote_port,
+            local_seq: seed,
+            client_ack: client_isn.wrapping_add(1),
+            hs_buf: Vec::with_capacity(16),
+            to_upstream: Vec::new(),
+            fin_sent: false,
+            last_active: Instant::now(),
+        }
+    }
+
+    fn flush_to_upstream(&mut self) -> Result<bool, ()> {
+        if self.to_upstream.is_empty() {
+            return Ok(false);
+        }
+        match self.stream.write(&self.to_upstream) {
+            Ok(0) => Err(()),
+            Ok(n) => {
+                self.to_upstream.drain(..n);
+                self.last_active = Instant::now();
+                Ok(true)
+            }
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                Ok(false)
+            }
+            Err(_) => Err(()),
+        }
+    }
+}
+
+fn open_tcp_bridge_stream(
+    socks5_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    uplink_iface: &str,
+) -> Option<(TcpStream, bool)> {
+    if socks5_port > 0 {
+        let proxy_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, socks5_port));
+        if let Ok(mut stream) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(250)) {
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_nonblocking(true);
+            let _ = stream.write_all(&[0x05, 0x01, 0x00]);
+            return Some((stream, true));
+        }
+    }
+    let target = SocketAddr::V4(SocketAddrV4::new(remote_ip, remote_port));
+    if let Ok(stream) = TcpStream::connect_timeout(&target, Duration::from_millis(800)) {
+        let _ = stream.set_nodelay(true);
+        #[cfg(unix)]
+        if !uplink_iface.is_empty() && uplink_iface != "auto" && uplink_iface != "lo0" {
+            let _ = darwin::bind_socket_if(stream.as_raw_fd(), false, uplink_iface);
+        }
+        let _ = stream.set_nonblocking(true);
+        return Some((stream, false));
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,20 +497,24 @@ fn run_utun_loop(
     uplink_iface: &str,
     dns_enabled: bool,
     dns_port: u16,
+    socks5_port: u16,
     block_quic: bool,
     metrics: &UtunMetrics,
     stop_flag: &AtomicBool,
 ) {
     let mut rx_buf = vec![0u8; (utun_cfg.mtu as usize).max(1500) + 128];
     let mut udp_rx_buf = vec![0u8; 4096];
-    let mut sessions: HashMap<UdpFlowKey, UdpNatSession> = HashMap::new();
+    let mut tcp_rx_buf = vec![0u8; TCP_MAX_SEG_PAYLOAD];
+    let mut udp_sessions: HashMap<FlowKey, UdpNatSession> = HashMap::new();
+    let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut last_gc = Instant::now();
+    let mut seq_seed: u32 = 0x1020_3040;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut did_work = false;
 
         // 1. Drain inbound packets from Darwin utun fd
-        for _ in 0..32 {
+        for _ in 0..48 {
             match darwin::utun_read(fd, &mut rx_buf) {
                 Ok(n) if n > 4 => {
                     did_work = true;
@@ -389,15 +538,174 @@ fn run_utun_loop(
                     if version != 4 || ihl < 20 || ip_pkt.len() < ihl {
                         continue;
                     }
+                    let total_ip_len = (u16::from_be_bytes([ip_pkt[2], ip_pkt[3]]) as usize).min(ip_pkt.len());
+                    if total_ip_len < ihl {
+                        continue;
+                    }
                     let proto = ip_pkt[9];
                     let src_ip = Ipv4Addr::new(ip_pkt[12], ip_pkt[13], ip_pkt[14], ip_pkt[15]);
                     let dst_ip = Ipv4Addr::new(ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19]);
-                    let l4 = &ip_pkt[ihl..];
+                    let l4 = &ip_pkt[ihl..total_ip_len];
 
                     if proto == IP_PROTO_ICMP {
                         if let Some(reply_ip) = build_icmp_echo_reply(src_ip, dst_ip, l4) {
                             if write_utun_ipv4(fd, &reply_ip, metrics) {
                                 metrics.icmp_replied.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else if proto == IP_PROTO_TCP && l4.len() >= 20 {
+                        let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                        let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                        let seq_num = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                        let data_off = ((l4[12] >> 4) as usize) * 4;
+                        let flags = l4[13];
+                        if data_off < 20 || data_off > l4.len() {
+                            continue;
+                        }
+                        let payload = &l4[data_off..];
+                        let key = FlowKey {
+                            client_ip: src_ip,
+                            client_port: src_port,
+                            remote_ip: dst_ip,
+                            remote_port: dst_port,
+                        };
+
+                        if (flags & TCP_FLAG_RST) != 0 {
+                            if tcp_sessions.remove(&key).is_some() {
+                                metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+
+                        if (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0 {
+                            if let Some(existing) = tcp_sessions.get_mut(&key) {
+                                let syn_ack = build_ipv4_tcp_packet(
+                                    existing.remote_ip,
+                                    existing.remote_port,
+                                    existing.client_ip,
+                                    existing.client_port,
+                                    existing.local_seq.wrapping_sub(1),
+                                    existing.client_ack,
+                                    TCP_FLAG_SYN | TCP_FLAG_ACK,
+                                    65535,
+                                    true,
+                                    &[],
+                                );
+                                let _ = write_utun_ipv4(fd, &syn_ack, metrics);
+                                existing.last_active = Instant::now();
+                                continue;
+                            }
+
+                            if tcp_sessions.len() >= MAX_TCP_SESSIONS {
+                                evict_oldest_tcp_session(&mut tcp_sessions);
+                            }
+
+                            seq_seed = seq_seed.wrapping_add(0x0101_0007);
+                            if let Some((stream, use_socks5)) =
+                                open_tcp_bridge_stream(socks5_port, dst_ip, dst_port, uplink_iface)
+                            {
+                                let mut sess =
+                                    TcpProxySession::new(stream, use_socks5, key, seq_num, seq_seed);
+                                let syn_ack = build_ipv4_tcp_packet(
+                                    dst_ip,
+                                    dst_port,
+                                    src_ip,
+                                    src_port,
+                                    sess.local_seq,
+                                    sess.client_ack,
+                                    TCP_FLAG_SYN | TCP_FLAG_ACK,
+                                    65535,
+                                    true,
+                                    &[],
+                                );
+                                sess.local_seq = sess.local_seq.wrapping_add(1);
+                                let _ = write_utun_ipv4(fd, &syn_ack, metrics);
+                                tcp_sessions.insert(key, sess);
+                                metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
+                            } else {
+                                let rst = build_ipv4_tcp_packet(
+                                    dst_ip,
+                                    dst_port,
+                                    src_ip,
+                                    src_port,
+                                    0,
+                                    seq_num.wrapping_add(1),
+                                    TCP_FLAG_RST | TCP_FLAG_ACK,
+                                    0,
+                                    false,
+                                    &[],
+                                );
+                                let _ = write_utun_ipv4(fd, &rst, metrics);
+                            }
+                            continue;
+                        }
+
+                        if let Some(sess) = tcp_sessions.get_mut(&key) {
+                            sess.last_active = Instant::now();
+                            if !payload.is_empty() {
+                                if seq_num == sess.client_ack {
+                                    sess.client_ack = sess.client_ack.wrapping_add(payload.len() as u32);
+                                    sess.to_upstream.extend_from_slice(payload);
+                                    if sess.state == TcpBridgeState::Established
+                                        && sess.flush_to_upstream().is_err()
+                                    {
+                                        sess.state = TcpBridgeState::Closing;
+                                    }
+                                }
+                                let ack = build_ipv4_tcp_packet(
+                                    sess.remote_ip,
+                                    sess.remote_port,
+                                    sess.client_ip,
+                                    sess.client_port,
+                                    sess.local_seq,
+                                    sess.client_ack,
+                                    TCP_FLAG_ACK,
+                                    65535,
+                                    false,
+                                    &[],
+                                );
+                                let _ = write_utun_ipv4(fd, &ack, metrics);
+                            }
+
+                            if (flags & TCP_FLAG_FIN) != 0 {
+                                let expected_fin_seq = seq_num.wrapping_add(payload.len() as u32);
+                                if expected_fin_seq == sess.client_ack {
+                                    sess.client_ack = sess.client_ack.wrapping_add(1);
+                                }
+                                let _ = sess.stream.shutdown(Shutdown::Write);
+                                if !sess.fin_sent {
+                                    sess.fin_sent = true;
+                                    let seq_now = sess.local_seq;
+                                    sess.local_seq = sess.local_seq.wrapping_add(1);
+                                    let fin_ack = build_ipv4_tcp_packet(
+                                        sess.remote_ip,
+                                        sess.remote_port,
+                                        sess.client_ip,
+                                        sess.client_port,
+                                        seq_now,
+                                        sess.client_ack,
+                                        TCP_FLAG_FIN | TCP_FLAG_ACK,
+                                        65535,
+                                        false,
+                                        &[],
+                                    );
+                                    let _ = write_utun_ipv4(fd, &fin_ack, metrics);
+                                } else {
+                                    let ack = build_ipv4_tcp_packet(
+                                        sess.remote_ip,
+                                        sess.remote_port,
+                                        sess.client_ip,
+                                        sess.client_port,
+                                        sess.local_seq,
+                                        sess.client_ack,
+                                        TCP_FLAG_ACK,
+                                        65535,
+                                        false,
+                                        &[],
+                                    );
+                                    let _ = write_utun_ipv4(fd, &ack, metrics);
+                                }
+                                sess.state = TcpBridgeState::Closing;
                             }
                         }
                     } else if proto == IP_PROTO_UDP && l4.len() >= 8 {
@@ -425,18 +733,18 @@ fn run_utun_loop(
                         }
 
                         if utun_cfg.relay_udp {
-                            let key = UdpFlowKey {
+                            let key = FlowKey {
                                 client_ip: src_ip,
                                 client_port: src_port,
                                 remote_ip: dst_ip,
                                 remote_port: dst_port,
                             };
-                            if !sessions.contains_key(&key) {
-                                if sessions.len() >= MAX_UDP_SESSIONS {
-                                    evict_oldest_session(&mut sessions);
+                            if !udp_sessions.contains_key(&key) {
+                                if udp_sessions.len() >= MAX_UDP_SESSIONS {
+                                    evict_oldest_udp_session(&mut udp_sessions);
                                 }
                                 if let Ok(sock) = create_bound_udp_socket(uplink_iface) {
-                                    sessions.insert(
+                                    udp_sessions.insert(
                                         key,
                                         UdpNatSession {
                                             socket: sock,
@@ -447,10 +755,10 @@ fn run_utun_loop(
                                             last_active: Instant::now(),
                                         },
                                     );
-                                    metrics.udp_sessions.store(sessions.len(), Ordering::Relaxed);
+                                    metrics.udp_sessions.store(udp_sessions.len(), Ordering::Relaxed);
                                 }
                             }
-                            if let Some(sess) = sessions.get_mut(&key) {
+                            if let Some(sess) = udp_sessions.get_mut(&key) {
                                 sess.last_active = Instant::now();
                                 let target = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
                                 let _ = sess.socket.send_to(payload, target);
@@ -459,7 +767,7 @@ fn run_utun_loop(
                     }
                 }
                 Ok(_) => break,
-                Err(e) if e == 35 || e == 11 || e == 4 => break, // EAGAIN/EWOULDBLOCK/EINTR
+                Err(e) if e == 35 || e == 11 || e == 4 => break,
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(20));
                     break;
@@ -467,8 +775,176 @@ fn run_utun_loop(
             }
         }
 
-        // 2. Poll active UDP NAT sockets for return traffic
-        for sess in sessions.values_mut() {
+        // 2. Drive active TCP proxy sessions
+        let mut dead_tcp_keys = Vec::new();
+        for (&key, sess) in tcp_sessions.iter_mut() {
+            match sess.state {
+                TcpBridgeState::SocksGreeting => {
+                    let mut tmp = [0u8; 2];
+                    match sess.stream.read(&mut tmp) {
+                        Ok(0) => {
+                            dead_tcp_keys.push((key, true));
+                            continue;
+                        }
+                        Ok(n) => {
+                            did_work = true;
+                            sess.hs_buf.extend_from_slice(&tmp[..n]);
+                            if sess.hs_buf.len() >= 2 {
+                                if sess.hs_buf[0] != 0x05 || sess.hs_buf[1] != 0x00 {
+                                    dead_tcp_keys.push((key, true));
+                                    continue;
+                                }
+                                sess.hs_buf.clear();
+                                let oct = sess.remote_ip.octets();
+                                let port_b = sess.remote_port.to_be_bytes();
+                                let req = [
+                                    0x05, 0x01, 0x00, 0x01, oct[0], oct[1], oct[2], oct[3],
+                                    port_b[0], port_b[1],
+                                ];
+                                if sess.stream.write_all(&req).is_err() {
+                                    dead_tcp_keys.push((key, true));
+                                    continue;
+                                }
+                                sess.state = TcpBridgeState::SocksConnect;
+                                sess.last_active = Instant::now();
+                            }
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            dead_tcp_keys.push((key, true));
+                            continue;
+                        }
+                    }
+                }
+                TcpBridgeState::SocksConnect => {
+                    let mut tmp = [0u8; 10];
+                    let need = 10usize.saturating_sub(sess.hs_buf.len());
+                    if need > 0 {
+                        match sess.stream.read(&mut tmp[..need]) {
+                            Ok(0) => {
+                                dead_tcp_keys.push((key, true));
+                                continue;
+                            }
+                            Ok(n) => {
+                                did_work = true;
+                                sess.hs_buf.extend_from_slice(&tmp[..n]);
+                            }
+                            Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                            Err(_) => {
+                                dead_tcp_keys.push((key, true));
+                                continue;
+                            }
+                        }
+                    }
+                    if sess.hs_buf.len() >= 10 {
+                        if sess.hs_buf[0] != 0x05 || sess.hs_buf[1] != 0x00 {
+                            dead_tcp_keys.push((key, true));
+                            continue;
+                        }
+                        sess.hs_buf.clear();
+                        sess.state = TcpBridgeState::Established;
+                        sess.last_active = Instant::now();
+                        if sess.flush_to_upstream().is_err() {
+                            dead_tcp_keys.push((key, true));
+                            continue;
+                        }
+                    }
+                }
+                TcpBridgeState::Established => {
+                    if !sess.to_upstream.is_empty() {
+                        match sess.flush_to_upstream() {
+                            Ok(true) => did_work = true,
+                            Ok(false) => {}
+                            Err(()) => {
+                                dead_tcp_keys.push((key, true));
+                                continue;
+                            }
+                        }
+                    }
+                    for _ in 0..8 {
+                        match sess.stream.read(&mut tcp_rx_buf) {
+                            Ok(0) => {
+                                if !sess.fin_sent {
+                                    sess.fin_sent = true;
+                                    let fin = build_ipv4_tcp_packet(
+                                        sess.remote_ip,
+                                        sess.remote_port,
+                                        sess.client_ip,
+                                        sess.client_port,
+                                        sess.local_seq,
+                                        sess.client_ack,
+                                        TCP_FLAG_FIN | TCP_FLAG_ACK,
+                                        65535,
+                                        false,
+                                        &[],
+                                    );
+                                    sess.local_seq = sess.local_seq.wrapping_add(1);
+                                    let _ = write_utun_ipv4(fd, &fin, metrics);
+                                }
+                                dead_tcp_keys.push((key, false));
+                                break;
+                            }
+                            Ok(n) => {
+                                did_work = true;
+                                sess.last_active = Instant::now();
+                                let seg = build_ipv4_tcp_packet(
+                                    sess.remote_ip,
+                                    sess.remote_port,
+                                    sess.client_ip,
+                                    sess.client_port,
+                                    sess.local_seq,
+                                    sess.client_ack,
+                                    TCP_FLAG_PSH | TCP_FLAG_ACK,
+                                    65535,
+                                    false,
+                                    &tcp_rx_buf[..n],
+                                );
+                                sess.local_seq = sess.local_seq.wrapping_add(n as u32);
+                                let _ = write_utun_ipv4(fd, &seg, metrics);
+                            }
+                            Err(ref e)
+                                if e.kind() == ErrorKind::WouldBlock
+                                    || e.kind() == ErrorKind::Interrupted =>
+                            {
+                                break;
+                            }
+                            Err(_) => {
+                                dead_tcp_keys.push((key, true));
+                                break;
+                            }
+                        }
+                    }
+                }
+                TcpBridgeState::Closing => {
+                    dead_tcp_keys.push((key, false));
+                }
+            }
+        }
+        if !dead_tcp_keys.is_empty() {
+            for (k, send_rst) in dead_tcp_keys {
+                if let Some(sess) = tcp_sessions.remove(&k) {
+                    if send_rst {
+                        let rst = build_ipv4_tcp_packet(
+                            sess.remote_ip,
+                            sess.remote_port,
+                            sess.client_ip,
+                            sess.client_port,
+                            sess.local_seq,
+                            sess.client_ack,
+                            TCP_FLAG_RST | TCP_FLAG_ACK,
+                            0,
+                            false,
+                            &[],
+                        );
+                        let _ = write_utun_ipv4(fd, &rst, metrics);
+                    }
+                }
+            }
+            metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
+        }
+
+        // 3. Poll active UDP NAT sockets for return traffic
+        for sess in udp_sessions.values_mut() {
             match sess.socket.recv_from(&mut udp_rx_buf) {
                 Ok((n, _from)) if n > 0 => {
                     did_work = true;
@@ -486,11 +962,15 @@ fn run_utun_loop(
             }
         }
 
-        // 3. Periodic GC of idle UDP NAT sessions
+        // 4. Periodic GC of idle UDP and TCP sessions
         if last_gc.elapsed() >= Duration::from_secs(5) {
-            let cutoff = Duration::from_secs(UDP_SESSION_IDLE_SECS);
-            sessions.retain(|_, s| s.last_active.elapsed() < cutoff);
-            metrics.udp_sessions.store(sessions.len(), Ordering::Relaxed);
+            let udp_cutoff = Duration::from_secs(UDP_SESSION_IDLE_SECS);
+            udp_sessions.retain(|_, s| s.last_active.elapsed() < udp_cutoff);
+            metrics.udp_sessions.store(udp_sessions.len(), Ordering::Relaxed);
+
+            let tcp_cutoff = Duration::from_secs(TCP_SESSION_IDLE_SECS);
+            tcp_sessions.retain(|_, s| s.last_active.elapsed() < tcp_cutoff);
+            metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
             last_gc = Instant::now();
         }
 
@@ -499,9 +979,20 @@ fn run_utun_loop(
         }
     }
     metrics.udp_sessions.store(0, Ordering::Relaxed);
+    metrics.tcp_sessions.store(0, Ordering::Relaxed);
 }
 
-fn evict_oldest_session(sessions: &mut HashMap<UdpFlowKey, UdpNatSession>) {
+fn evict_oldest_udp_session(sessions: &mut HashMap<FlowKey, UdpNatSession>) {
+    if let Some(oldest_key) = sessions
+        .iter()
+        .min_by_key(|(_, s)| s.last_active)
+        .map(|(k, _)| *k)
+    {
+        sessions.remove(&oldest_key);
+    }
+}
+
+fn evict_oldest_tcp_session(sessions: &mut HashMap<FlowKey, TcpProxySession>) {
     if let Some(oldest_key) = sessions
         .iter()
         .min_by_key(|(_, s)| s.last_active)
@@ -565,12 +1056,11 @@ pub fn internet_checksum(data: &[u8]) -> u16 {
 }
 
 pub fn build_icmp_echo_reply(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, icmp: &[u8]) -> Option<Vec<u8>> {
-    // ICMP Echo Request: type=8, code=0, min 8 bytes
     if icmp.len() < 8 || icmp[0] != 8 || icmp[1] != 0 {
         return None;
     }
     let mut reply_icmp = icmp.to_vec();
-    reply_icmp[0] = 0; // Echo Reply
+    reply_icmp[0] = 0;
     reply_icmp[1] = 0;
     reply_icmp[2] = 0;
     reply_icmp[3] = 0;
@@ -579,12 +1069,12 @@ pub fn build_icmp_echo_reply(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, icmp: &[u8]) ->
 
     let total_len = (20 + reply_icmp.len()) as u16;
     let mut ip = vec![0u8; 20 + reply_icmp.len()];
-    ip[0] = 0x45; // IPv4, IHL=5
+    ip[0] = 0x45;
     ip[1] = 0;
     ip[2..4].copy_from_slice(&total_len.to_be_bytes());
     ip[4..6].copy_from_slice(&0u16.to_be_bytes());
-    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
-    ip[8] = 64; // TTL
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
     ip[9] = IP_PROTO_ICMP;
     ip[12..16].copy_from_slice(&dst_ip.octets());
     ip[16..20].copy_from_slice(&src_ip.octets());
@@ -605,7 +1095,6 @@ pub fn build_ipv4_udp_packet(
     let total_len = (20 + udp_len as usize) as u16;
     let mut pkt = vec![0u8; total_len as usize];
 
-    // IPv4 header
     pkt[0] = 0x45;
     pkt[1] = 0;
     pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
@@ -618,13 +1107,11 @@ pub fn build_ipv4_udp_packet(
     let ip_csum = internet_checksum(&pkt[..20]);
     pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
-    // UDP header
     pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
     pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
     pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
     pkt[28..].copy_from_slice(payload);
 
-    // UDP checksum with IPv4 pseudo-header
     let mut pseudo = Vec::with_capacity(12 + udp_len as usize);
     pseudo.extend_from_slice(&src_ip.octets());
     pseudo.extend_from_slice(&dst_ip.octets());
@@ -637,6 +1124,66 @@ pub fn build_ipv4_udp_packet(
         udp_csum = 0xffff;
     }
     pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
+    pkt
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_ipv4_tcp_packet(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+    window: u16,
+    include_mss_opt: bool,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp_hdr_len = if include_mss_opt { 24usize } else { 20usize };
+    let tcp_len = tcp_hdr_len + payload.len();
+    let total_len = (20 + tcp_len) as u16;
+    let mut pkt = vec![0u8; total_len as usize];
+
+    pkt[0] = 0x45;
+    pkt[1] = 0;
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[4..6].copy_from_slice(&0u16.to_be_bytes());
+    pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = IP_PROTO_TCP;
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_csum = internet_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    let tcp = &mut pkt[20..];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq_num.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack_num.to_be_bytes());
+    tcp[12] = ((tcp_hdr_len / 4) as u8) << 4;
+    tcp[13] = flags;
+    tcp[14..16].copy_from_slice(&window.to_be_bytes());
+    if include_mss_opt {
+        let mss = (TCP_MAX_SEG_PAYLOAD as u16).to_be_bytes();
+        tcp[20] = 2;
+        tcp[21] = 4;
+        tcp[22] = mss[0];
+        tcp[23] = mss[1];
+    }
+    tcp[tcp_hdr_len..].copy_from_slice(payload);
+
+    let tcp_len_u16 = tcp_len as u16;
+    let mut pseudo = Vec::with_capacity(12 + tcp_len);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
+    pseudo.push(0);
+    pseudo.push(IP_PROTO_TCP);
+    pseudo.extend_from_slice(&tcp_len_u16.to_be_bytes());
+    pseudo.extend_from_slice(&pkt[20..]);
+    let tcp_csum = internet_checksum(&pseudo);
+    pkt[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
     pkt
 }
 
@@ -657,7 +1204,7 @@ mod tests {
         assert_eq!(reply[9], IP_PROTO_ICMP);
         assert_eq!(&reply[12..16], &[198, 18, 0, 2]);
         assert_eq!(&reply[16..20], &[198, 18, 0, 1]);
-        assert_eq!(reply[20], 0); // Echo Reply
+        assert_eq!(reply[20], 0);
         assert_eq!(internet_checksum(&reply[..20]), 0);
         assert_eq!(internet_checksum(&reply[20..]), 0);
     }
@@ -676,5 +1223,28 @@ mod tests {
         assert_eq!(u16::from_be_bytes([pkt[20], pkt[21]]), 53);
         assert_eq!(u16::from_be_bytes([pkt[22], pkt[23]]), 54321);
         assert_ne!(u16::from_be_bytes([pkt[26], pkt[27]]), 0);
+    }
+
+    #[test]
+    fn ipv4_tcp_packet_checksum_verifies() {
+        let pkt = build_ipv4_tcp_packet(
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            Ipv4Addr::new(198, 18, 0, 1),
+            51234,
+            1000,
+            2000,
+            TCP_FLAG_SYN | TCP_FLAG_ACK,
+            65535,
+            true,
+            b"",
+        );
+        assert_eq!(pkt.len(), 20 + 24);
+        assert_eq!(internet_checksum(&pkt[..20]), 0);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&[1, 1, 1, 1, 198, 18, 0, 1, 0, IP_PROTO_TCP]);
+        pseudo.extend_from_slice(&(24u16).to_be_bytes());
+        pseudo.extend_from_slice(&pkt[20..]);
+        assert_eq!(internet_checksum(&pseudo), 0);
     }
 }

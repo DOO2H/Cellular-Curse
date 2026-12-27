@@ -130,6 +130,7 @@ struct UtunStatus: Codable, Equatable {
     var icmp_replied: UInt64
     var ipv6_dropped: UInt64
     var udp_sessions: Int
+    var tcp_sessions: Int
     var last_error: String
 
     init(
@@ -148,6 +149,7 @@ struct UtunStatus: Codable, Equatable {
         icmp_replied: UInt64 = 0,
         ipv6_dropped: UInt64 = 0,
         udp_sessions: Int = 0,
+        tcp_sessions: Int = 0,
         last_error: String = ""
     ) {
         self.active = active
@@ -165,6 +167,7 @@ struct UtunStatus: Codable, Equatable {
         self.icmp_replied = icmp_replied
         self.ipv6_dropped = ipv6_dropped
         self.udp_sessions = udp_sessions
+        self.tcp_sessions = tcp_sessions
         self.last_error = last_error
     }
 
@@ -185,6 +188,7 @@ struct UtunStatus: Codable, Equatable {
         icmp_replied = try c.decodeIfPresent(UInt64.self, forKey: .icmp_replied) ?? 0
         ipv6_dropped = try c.decodeIfPresent(UInt64.self, forKey: .ipv6_dropped) ?? 0
         udp_sessions = try c.decodeIfPresent(Int.self, forKey: .udp_sessions) ?? 0
+        tcp_sessions = try c.decodeIfPresent(Int.self, forKey: .tcp_sessions) ?? 0
         last_error = try c.decodeIfPresent(String.self, forKey: .last_error) ?? ""
     }
 }
@@ -256,7 +260,7 @@ struct DaemonSnapshot: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.1.0"
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.2.0"
         uptime_secs = try c.decodeIfPresent(UInt64.self, forKey: .uptime_secs) ?? 0
         bypass_until_unix = try c.decodeIfPresent(UInt64.self, forKey: .bypass_until_unix) ?? 0
         total_bytes_up = try c.decodeIfPresent(UInt64.self, forKey: .total_bytes_up) ?? 0

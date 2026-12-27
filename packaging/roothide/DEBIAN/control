@@ -1,8 +1,8 @@
 Package: com.cellularcurse.ios
 Name: Cellular Curse (RootHide)
-Version: 2.1.0
+Version: 2.2.0
 Architecture: iphoneos-arm64e
-Description: Cellular Curse v2.1.0 — Pure Rust Darwin utun L3 tunnel, custom app icon, High-performance iOS RootHide network core with real IPv6 kernel/PF/ND6 lockdown, Strict Hotspot Proxy, Anti-DPI & Obfuscation, per-host bandwidth/jitter shaper, rustls Encrypted Smart DNS (DoT/DoH), operational presets, and native Arabic UI.
+Description: Cellular Curse v2.2.0 — Pure Rust Darwin utun L3 tunnel, custom app icon, High-performance iOS RootHide network core with real IPv6 kernel/PF/ND6 lockdown, Strict Hotspot Proxy, Anti-DPI & Obfuscation, per-host bandwidth/jitter shaper, rustls Encrypted Smart DNS (DoT/DoH), operational presets, and native Arabic UI.
 Maintainer: Cellular Curse Team <support@cellularcurse.local>
 Author: Cellular Curse Team
 Section: Networking

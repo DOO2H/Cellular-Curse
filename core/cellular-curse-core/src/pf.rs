@@ -188,12 +188,32 @@ pub fn generate_anchor_rules(cfg: &CellularCurseConfig, nat64_detected: bool) ->
     generate_anchor_rules_with_gateway(cfg, nat64_detected, &gw, &subnet)
 }
 
+pub fn apply_kernel_sysctl(cfg: &CellularCurseConfig) {
+    if cfg.ttl.custom_iphone_ttl_enabled && !cfg.safe_standby {
+        let _ = darwin::sysctl_set_i32("net.inet.ip.ttl", i32::from(cfg.ttl.iphone_ttl));
+        let _ = darwin::sysctl_set_i32("net.inet6.ip6.hlim", i32::from(cfg.ttl.iphone_ttl));
+    } else if cfg.safe_standby {
+        let _ = darwin::sysctl_set_i32("net.inet.ip.ttl", 64);
+        let _ = darwin::sysctl_set_i32("net.inet6.ip6.hlim", 64);
+    }
+
+    if cfg.effective_block_clients_ipv6() {
+        let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
+    } else {
+        let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 1);
+    }
+}
+
 pub fn apply_pf_anchor(
     cfg: &CellularCurseConfig,
     nat64_detected: bool,
     dry_run: bool,
 ) -> PfApplyResult {
     let rules = generate_anchor_rules(cfg, nat64_detected);
+    if !dry_run {
+        apply_kernel_sysctl(cfg);
+    }
+
     let Some(pfctl) = find_pfctl() else {
         return PfApplyResult {
             applied: false,
@@ -201,7 +221,7 @@ pub fn apply_pf_anchor(
             pfctl_path: String::new(),
             active_anchor: String::new(),
             rules_generated: rules,
-            message: "pfctl غير موجود في هذا النظام؛ يعمل المحرك بوضع البروكسي الصريح (HTTP/SOCKS5) وND6 فقط.".to_string(),
+            message: "pfctl غير موجود في هذا النظام؛ تم تطبيق sysctl ويعمل المحرك بوضع البروكسي الصريح (HTTP/SOCKS5) وND6.".to_string(),
         };
     };
 
@@ -229,22 +249,6 @@ pub fn apply_pf_anchor(
             rules_generated: rules,
             message: "وضع المحاكاة الآمنة (Dry-Run): تم توليد القواعد دون تطبيقها على النواة.".to_string(),
         };
-    }
-
-    // Apply sysctl TTL & IPv6 forwarding state
-    if cfg.ttl.custom_iphone_ttl_enabled && !cfg.safe_standby {
-        let _ = darwin::sysctl_set_i32("net.inet.ip.ttl", i32::from(cfg.ttl.iphone_ttl));
-        let _ = darwin::sysctl_set_i32("net.inet6.ip6.hlim", i32::from(cfg.ttl.iphone_ttl));
-    } else if cfg.safe_standby {
-        let _ = darwin::sysctl_set_i32("net.inet.ip.ttl", 64);
-        let _ = darwin::sysctl_set_i32("net.inet6.ip6.hlim", 64);
-    }
-
-    // Disable IPv6 forwarding at kernel level when hotspot clients IPv6 is blocked
-    if cfg.effective_block_clients_ipv6() {
-        let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
-    } else {
-        let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 1);
     }
 
     // Ensure PF is enabled via reference-counted `pfctl -E` (safe on iOS/Darwin)

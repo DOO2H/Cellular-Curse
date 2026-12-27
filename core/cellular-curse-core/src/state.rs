@@ -132,6 +132,8 @@ pub struct UtunStatus {
     pub icmp_replied: u64,
     pub ipv6_dropped: u64,
     pub udp_sessions: usize,
+    #[serde(default)]
+    pub tcp_sessions: usize,
     pub last_error: String,
 }
 
