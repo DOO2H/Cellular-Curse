@@ -1,0 +1,48 @@
+# Cellular Curse v2.0.0 (iOS RootHide & Rootless)
+
+محرك شبكة متقدم لنظام iOS (دعم كامل لـ **Dopamine RootHide `iphoneos-arm64e`** و**Rootless `iphoneos-arm64`**) مبني بلغة Rust + Darwin/XNU C Shim + واجهة SwiftUI عربية أصلية ولوحة تحكم ويب مدمجة.
+
+## أبرز ما هو جديد في الإصدار v2.0.0
+
+### 1. إغلاق IPv6 الفعلي متعدد الطبقات (Real IPv6 Lockdown)
+- **جدار PF تحت المرساة الفعلية للنظام (`com.apple/cellularcurse`)**: تحميل القواعد داخل المرساة الفرعية المقيّمة فعلياً من نواة XNU مع تفعيل `pfctl -E`، وإغلاق كامل لحركة `inet6` (TCP / UDP / ICMPv6 Router Solicitation & Advertisement) ومنع تسرب IPv6 للآيفون ولعملاء نقطة الاتصال (`bridge100`).
+- **تعطيل ND6 وإزالة عناوين IPv6 على مستوى النواة (`darwin_net.c`)**:
+  - ضبط علم `ND6_IFF_IFDISABLED` عبر `SIOCSIFINFO_IN6` على واجهة الإنترنت (`pdp_ip*` / `en0`) وواجهة نقطة الاتصال (`bridge100`).
+  - إزالة العناوين العالمية لـ IPv6 (`SIOCDIFADDR_IN6`) وتصفير `net.inet6.ip6.forwarding` عند حظر IPv6 للعملاء.
+- **حماية NAT64 + خيار التجاوز الإجباري (`force_block_ipv6_override`)**:
+  - يكتشف شبكات NAT64/DNS64 لحماية الاتصال تلقائياً، مع خيار تجاوز صريح لمن يريد إغلاق IPv6 بالكامل.
+- **تنظيف DNS الكامل (AAAA + HTTPS/SVCB Type 65 + مسح الكاش الفوري)**:
+  - حجب سجلات `AAAA` وإزالة تلميحات `ipv6hint` داخل سجلات `HTTPS/SVCB` مع دعم مسح كاش DNS فوراً عبر `/api/dns/flush` أو تلقائياً عند تغيير الإعدادات.
+- **حالة تنفيذ حية (`Ipv6EnforcementStatus` عبر `/api/ipv6/status`)**: تعرض بدقة هل الحظر فعّال على الآيفون/العملاء، حالة PF Anchor، حالة ND6، وعناوين Global IPv6 المتبقية.
+
+### 2. أوضاع التشغيل السريعة (Operational Presets — `/api/preset`)
+- `balanced` — الوضع المتوازن.
+- `stealth_antidpi` — تخفّي وكسر فحص الحزم (TLS Multi-Split + Stealth Obfuscation + حجب QUIC + DoT).
+- `ipv4_lockdown` — إغلاق IPv6 كامل وإجبار IPv4.
+- `low_latency_gaming` — تحسين زمن الاستجابة ومخازن المقبس للألعاب.
+- `hotspot_shield` — درع نقطة الاتصال الصارم (عزل العملاء، توحيد TTL=64، حجب تحديثات الخلفية وIPv6 للعملاء).
+
+### 3. قدرات الشبكة المتكاملة
+- **Strict Hotspot Proxy**: بروكسي شفاف (`10800`)، HTTP/CONNECT (`10808`)، SOCKS5 (`10809`)، ملف PAC (`/pac`)، وحقن بروكسي النظام عبر `SystemConfiguration`.
+- **Anti-DPI & Obfuscation**: تقسيم TLS ClientHello (بما فيه PQC)، تجزئة TCP، تقطيع HTTP Host، وTCP MSS Clamping.
+- **Encrypted Smart DNS (`rustls 0.23`)**: DoT (TLS 1.3/1.2) وDoH (RFC 8484) مع الرجوع الآمن إلى UDP وServe-Stale.
+- **Per-Host & Per-Device Shaper**: تقييد سرعة حي من `1 B/s` حتى `50 MB/s`، تجميد/قطع فوري، وإبقاء صارم (`Strict Keep-Alive`).
+- **Dead-Man's Switch & Emergency Reset**: تراجع تلقائي آمن + أداة CLI `cellular-curse-ctl`.
+
+## أوامر CLI (`cellular-curse-ctl`)
+```bash
+cellular-curse-ctl --status
+cellular-curse-ctl --ipv6-status
+cellular-curse-ctl --preset ipv4_lockdown
+cellular-curse-ctl --dns-flush
+cellular-curse-ctl --bypass 60
+cellular-curse-ctl --reset
+```
+
+## البناء والتصدير (macOS / GitHub Actions)
+```bash
+chmod +x scripts/build_ios_rootless.sh scripts/build_ios_roothide.sh scripts/generate_sileo_repo.sh
+./scripts/build_ios_rootless.sh
+./scripts/build_ios_roothide.sh
+./scripts/generate_sileo_repo.sh
+```

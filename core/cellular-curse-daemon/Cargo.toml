@@ -1,0 +1,16 @@
+[package]
+name = "cellular-curse-daemon"
+version.workspace = true
+edition.workspace = true
+description = "Cellular Curse iOS RootHide/Rootless networking daemon (Strict Proxy, Real IPv6 Lockdown, Anti-DPI, Shaper, SOCKS5 TCP/UDP, Smart DNS DoT/DoH, SSE API & Arabic Dashboard)"
+
+[features]
+default = ["encrypted-dns"]
+encrypted-dns = ["cellular-curse-core/encrypted-dns"]
+
+[dependencies]
+cellular-curse-core = { path = "../cellular-curse-core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"

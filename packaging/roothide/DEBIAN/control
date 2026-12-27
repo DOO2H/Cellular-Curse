@@ -1,0 +1,11 @@
+Package: com.cellularcurse.ios
+Name: Cellular Curse (RootHide)
+Version: 2.0.0
+Architecture: iphoneos-arm64e
+Description: Cellular Curse v2.0.0 — High-performance iOS RootHide network core with real IPv6 kernel/PF/ND6 lockdown, Strict Hotspot Proxy, Anti-DPI & Obfuscation, per-host bandwidth/jitter shaper, rustls Encrypted Smart DNS (DoT/DoH), operational presets, and native Arabic UI.
+Maintainer: Cellular Curse Team <support@cellularcurse.local>
+Author: Cellular Curse Team
+Section: Networking
+Depends: firmware (>= 15.0)
+Conflicts: com.netpulse.ios
+Replaces: com.netpulse.ios

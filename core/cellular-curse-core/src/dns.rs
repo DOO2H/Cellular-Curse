@@ -1,0 +1,884 @@
+use crate::config::{DnsConfig, DnsUpstreamMode, CellularCurseConfig};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use crate::darwin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+use tokio::net::TcpSocket;
+
+static DNS_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub fn flush_dns_cache() -> u64 {
+    DNS_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Parses the minimum TTL across Answer resource records (clamped to 10..=3600s).
+pub fn extract_min_dns_ttl(packet: &[u8]) -> u64 {
+    if packet.len() < 12 {
+        return 60;
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    if ancount == 0 {
+        return 30;
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = match skip_dns_name(packet, pos) {
+            Some(p) => p + 4,
+            None => return 60,
+        };
+        if pos > packet.len() {
+            return 60;
+        }
+    }
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..ancount {
+        pos = match skip_dns_name(packet, pos) {
+            Some(p) => p,
+            None => break,
+        };
+        if pos + 10 > packet.len() {
+            break;
+        }
+        let ttl = u32::from_be_bytes([packet[pos + 4], packet[pos + 5], packet[pos + 6], packet[pos + 7]]);
+        let rdlen = u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]) as usize;
+        pos += 10 + rdlen;
+        if pos > packet.len() {
+            break;
+        }
+        min_ttl = Some(min_ttl.map(|m| m.min(ttl)).unwrap_or(ttl));
+    }
+    u64::from(min_ttl.unwrap_or(60)).clamp(10, 3600)
+}
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
+use tokio::sync::RwLock;
+
+#[cfg(feature = "encrypted-dns")]
+use std::sync::Once;
+#[cfg(feature = "encrypted-dns")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "encrypted-dns")]
+use tokio::net::TcpStream;
+
+#[cfg(feature = "encrypted-dns")]
+static RUSTLS_INIT: Once = Once::new();
+
+/// Ensures rustls ring crypto provider is registered safely (idempotent).
+#[allow(deprecated)]
+pub fn init_tls_provider() {
+    #[cfg(feature = "encrypted-dns")]
+    {
+        RUSTLS_INIT.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+}
+
+pub fn is_encrypted_dns_compiled() -> bool {
+    cfg!(feature = "encrypted-dns")
+}
+
+#[derive(Debug, Clone)]
+pub struct DnsQuestion {
+    pub qname: String,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    response: Vec<u8>,
+    expires_at: Instant,
+}
+
+fn find_question_end(packet: &[u8]) -> Option<usize> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut steps = 0usize;
+    while pos < packet.len() && steps < 128 {
+        steps += 1;
+        let len = packet[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if (len & 0xC0) != 0 || pos + len > packet.len() {
+            return None;
+        }
+        pos += len;
+    }
+    if pos + 4 > packet.len() {
+        return None;
+    }
+    Some(pos + 4)
+}
+
+pub fn parse_dns_question(packet: &[u8]) -> Option<DnsQuestion> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut labels = Vec::new();
+    let mut steps = 0usize;
+    while pos < packet.len() && steps < 128 {
+        steps += 1;
+        let len = packet[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if (len & 0xC0) != 0 || pos + len > packet.len() {
+            return None;
+        }
+        let label = String::from_utf8_lossy(&packet[pos..pos + len]).to_ascii_lowercase();
+        labels.push(label);
+        pos += len;
+    }
+    if pos + 4 > packet.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+    let qclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+    Some(DnsQuestion {
+        qname: labels.join("."),
+        qtype,
+        qclass,
+    })
+}
+
+pub fn build_empty_noerror_response(query: &[u8]) -> Vec<u8> {
+    if query.len() < 12 {
+        return Vec::new();
+    }
+    let end = find_question_end(query).unwrap_or(query.len());
+    let mut resp = query[..end].to_vec();
+    resp[2] = (query[2] & 0x01) | 0x80;
+    resp[3] = 0x80;
+    resp[4] = 0;
+    resp[5] = 1;
+    resp[6..12].fill(0);
+    resp
+}
+
+pub fn build_nxdomain_response(query: &[u8]) -> Vec<u8> {
+    let mut resp = build_empty_noerror_response(query);
+    if resp.len() >= 4 {
+        resp[3] = 0x83;
+    }
+    resp
+}
+
+fn build_a_record_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
+    let q_end = find_question_end(query)?;
+    let mut resp = Vec::with_capacity(q_end + 16);
+    resp.extend_from_slice(&query[..q_end]);
+    resp[2] = (query[2] & 0x01) | 0x80;
+    resp[3] = 0x80;
+    resp[4] = 0;
+    resp[5] = 1;
+    resp[6] = 0;
+    resp[7] = 1;
+    resp[8..12].fill(0);
+    resp.extend_from_slice(&[
+        0xC0, 0x0C, // Name pointer to offset 12
+        0x00, 0x01, // Type A
+        0x00, 0x01, // Class IN
+        0x00, 0x00, 0x00, 0x3C, // TTL 60s
+        0x00, 0x04, // RDLENGTH 4
+    ]);
+    resp.extend_from_slice(&ip.octets());
+    Some(resp)
+}
+
+pub fn is_hardcoded_doh_domain(qname: &str) -> bool {
+    let h = qname.to_ascii_lowercase();
+    const DOH_HOSTS: &[&str] = &[
+        "dns.google",
+        "dns.google.com",
+        "cloudflare-dns.com",
+        "mozilla.cloudflare-dns.com",
+        "dns.quad9.net",
+        "doh.opendns.com",
+        "dns.nextdns.io",
+        "dns.adguard.com",
+        "dns.adguard-dns.com",
+        "mask.icloud.com",
+        "mask-h2.icloud.com",
+    ];
+    DOH_HOSTS
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+/// Parses an HTTPS DoH URL into (host, port, path).
+pub fn parse_doh_url(url: &str) -> Option<(String, u16, String)> {
+    let stripped = url.trim().strip_prefix("https://")?;
+    let (authority, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, "/dns-query"),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let h = &authority[1..end];
+        let rest = &authority[end + 1..];
+        let p = rest
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(443);
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().ok()?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 443)
+    };
+    let clean_path = if path.is_empty() { "/dns-query" } else { path };
+    Some((host, port, clean_path.to_string()))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let rel_end = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let line = std::str::from_utf8(&raw[pos..pos + rel_end]).ok()?.trim();
+        let hex_part = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex_part, 16).ok()?;
+        pos += rel_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        if pos + size > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size;
+        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        }
+    }
+    Some(out)
+}
+
+/// Extracts DNS wire bytes from an HTTP/1.1 DoH response (supports Content-Length and chunked).
+pub fn decode_http_dns_response(raw: &[u8]) -> Option<Vec<u8>> {
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..sep]).ok()?;
+    let status_line = head.lines().next()?;
+    let status_code = status_line.split_whitespace().nth(1)?;
+    if status_code != "200" {
+        return None;
+    }
+    let body = &raw[sep + 4..];
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    let payload = if is_chunked {
+        decode_chunked_body(body)?
+    } else {
+        body.to_vec()
+    };
+    if payload.len() >= 12 {
+        Some(payload)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "encrypted-dns")]
+#[allow(deprecated)]
+fn build_rustls_client_config(alpn: Vec<Vec<u8>>) -> Option<Arc<rustls::ClientConfig>> {
+    static DOT_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static DOH_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let make = |protos: Vec<Vec<u8>>| -> Option<Arc<rustls::ClientConfig>> {
+        init_tls_provider();
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        tls_cfg.alpn_protocols = protos;
+        Some(Arc::new(tls_cfg))
+    };
+    if alpn.len() == 1 && alpn[0] == b"dot" {
+        if let Some(c) = DOT_CFG.get() {
+            return Some(Arc::clone(c));
+        }
+        let created = make(alpn)?;
+        let _ = DOT_CFG.set(Arc::clone(&created));
+        return Some(created);
+    }
+    if alpn.len() == 1 && alpn[0] == b"http/1.1" {
+        if let Some(c) = DOH_CFG.get() {
+            return Some(Arc::clone(c));
+        }
+        let created = make(alpn)?;
+        let _ = DOH_CFG.set(Arc::clone(&created));
+        return Some(created);
+    }
+    make(alpn)
+}
+
+async fn connect_dns_tcp_bound(addr_str: &str, uplink: &str) -> Option<TcpStream> {
+    let mut addrs = tokio::net::lookup_host(addr_str).await.ok()?;
+    let target = addrs.next()?;
+    let sock = if target.is_ipv6() {
+        TcpSocket::new_v6().ok()?
+    } else {
+        TcpSocket::new_v4().ok()?
+    };
+    #[cfg(unix)]
+    if !uplink.is_empty() && uplink != "lo0" {
+        let _ = darwin::bind_socket_if(sock.as_raw_fd(), target.is_ipv6(), uplink);
+    }
+    let tcp = sock.connect(target).await.ok()?;
+    let _ = tcp.set_nodelay(true);
+    Some(tcp)
+}
+
+/// RFC 7858 DNS-over-TLS (DoT) using rustls + tokio-rustls + webpki-roots.
+#[cfg(feature = "encrypted-dns")]
+async fn forward_dot(query: &[u8], server_addr: &str, sni: &str) -> Option<Vec<u8>> {
+    if query.len() > u16::MAX as usize || server_addr.trim().is_empty() {
+        return None;
+    }
+    let tls_cfg = build_rustls_client_config(vec![b"dot".to_vec()])?;
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let server_name_str = if sni.trim().is_empty() {
+        server_addr
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(server_addr)
+    } else {
+        sni.trim()
+    };
+    let server_name =
+        tokio_rustls::rustls::pki_types::ServerName::try_from(server_name_str.to_string()).ok()?;
+
+    let io_future = async {
+        let uplink_if = darwin::probe_capabilities().detected_uplink;
+        let tcp = match connect_dns_tcp_bound(server_addr.trim(), &uplink_if).await {
+            Some(s) => s,
+            None => {
+                let s = TcpStream::connect(server_addr.trim()).await.ok()?;
+                let _ = s.set_nodelay(true);
+                s
+            }
+        };
+        let mut tls = connector.connect(server_name, tcp).await.ok()?;
+        let len_prefix = (query.len() as u16).to_be_bytes();
+        tls.write_all(&len_prefix).await.ok()?;
+        tls.write_all(query).await.ok()?;
+        tls.flush().await.ok()?;
+
+        let mut resp_len_buf = [0u8; 2];
+        tls.read_exact(&mut resp_len_buf).await.ok()?;
+        let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
+        if !(12..=16384).contains(&resp_len) {
+            return None;
+        }
+        let mut resp = vec![0u8; resp_len];
+        tls.read_exact(&mut resp).await.ok()?;
+        Some(resp)
+    };
+
+    tokio::time::timeout(Duration::from_millis(3500), io_future)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// RFC 8484 DNS-over-HTTPS (DoH POST application/dns-message) using rustls + tokio-rustls.
+#[cfg(feature = "encrypted-dns")]
+async fn forward_doh(query: &[u8], doh_url: &str, doh_sni: &str) -> Option<Vec<u8>> {
+    let (host, port, path) = parse_doh_url(doh_url)?;
+    let sni = if doh_sni.trim().is_empty() {
+        host.as_str()
+    } else {
+        doh_sni.trim()
+    };
+    let tls_cfg = build_rustls_client_config(vec![b"http/1.1".to_vec()])?;
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let server_name =
+        tokio_rustls::rustls::pki_types::ServerName::try_from(sni.to_string()).ok()?;
+    let dial_addr = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let io_future = async {
+        let uplink_if = darwin::probe_capabilities().detected_uplink;
+        let tcp = match connect_dns_tcp_bound(&dial_addr, &uplink_if).await {
+            Some(s) => s,
+            None => {
+                let s = TcpStream::connect(&dial_addr).await.ok()?;
+                let _ = s.set_nodelay(true);
+                s
+            }
+        };
+        let mut tls = connector.connect(server_name, tcp).await.ok()?;
+        let req_head = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: {sni}\r\n\
+             Accept: application/dns-message\r\n\
+             Content-Type: application/dns-message\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            query.len()
+        );
+        tls.write_all(req_head.as_bytes()).await.ok()?;
+        tls.write_all(query).await.ok()?;
+        tls.flush().await.ok()?;
+
+        let mut raw = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 2048];
+        loop {
+            match tls.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len() > 65536 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        decode_http_dns_response(&raw)
+    };
+
+    tokio::time::timeout(Duration::from_millis(4000), io_future)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(feature = "encrypted-dns"))]
+async fn forward_dot(_query: &[u8], _server_addr: &str, _sni: &str) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(feature = "encrypted-dns"))]
+async fn forward_doh(_query: &[u8], _doh_url: &str, _doh_sni: &str) -> Option<Vec<u8>> {
+    None
+}
+
+async fn forward_upstream(query: &[u8], dns_cfg: &DnsConfig) -> Option<Vec<u8>> {
+    match dns_cfg.upstream_mode {
+        DnsUpstreamMode::Dot => {
+            if let Some(r) = forward_dot(query, &dns_cfg.dot_primary, &dns_cfg.dot_sni).await {
+                return Some(r);
+            }
+            if let Some(r) =
+                forward_dot(query, &dns_cfg.dot_secondary, &dns_cfg.dot_secondary_sni).await
+            {
+                return Some(r);
+            }
+            if dns_cfg.fallback_to_udp {
+                return forward_udp_pair(query, dns_cfg).await;
+            }
+            None
+        }
+        DnsUpstreamMode::Doh => {
+            if let Some(r) = forward_doh(query, &dns_cfg.doh_url, &dns_cfg.doh_sni).await {
+                return Some(r);
+            }
+            if let Some(r) = forward_dot(query, &dns_cfg.dot_primary, &dns_cfg.dot_sni).await {
+                return Some(r);
+            }
+            if dns_cfg.fallback_to_udp {
+                return forward_udp_pair(query, dns_cfg).await;
+            }
+            None
+        }
+        DnsUpstreamMode::Udp => forward_udp_pair(query, dns_cfg).await,
+    }
+}
+
+async fn forward_udp_pair(query: &[u8], dns_cfg: &DnsConfig) -> Option<Vec<u8>> {
+    match forward_udp(query, &dns_cfg.upstream_primary).await {
+        Some(r) => Some(r),
+        None => forward_udp(query, &dns_cfg.upstream_secondary).await,
+    }
+}
+
+pub async fn run_smart_dns_server(
+    bind_addr: String,
+    cfg: Arc<RwLock<CellularCurseConfig>>,
+) -> Result<(), String> {
+    init_tls_provider();
+    let socket = UdpSocket::bind(&bind_addr)
+        .await
+        .map_err(|e| format!("DNS bind {bind_addr} failed: {e}"))?;
+    let socket = Arc::new(socket);
+    let cache: Arc<RwLock<HashMap<(String, u16), CacheEntry>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let (len, peer) = match socket.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let query = buf[..len].to_vec();
+        let sock_clone = Arc::clone(&socket);
+        let cfg_clone = Arc::clone(&cfg);
+        let cache_clone = Arc::clone(&cache);
+
+        tokio::spawn(async move {
+            let Some(q) = parse_dns_question(&query) else {
+                return;
+            };
+            let cfg_now = cfg_clone.read().await.clone();
+            if !cfg_now.dns.enabled {
+                if let Some(mut resp) = forward_udp_pair(&query, &cfg_now.dns).await {
+                    if resp.len() >= 2 && query.len() >= 2 {
+                        resp[0] = query[0];
+                        resp[1] = query[1];
+                    }
+                    let _ = sock_clone.send_to(&resp, peer).await;
+                }
+                return;
+            }
+
+            if cfg_now.dns.block_hardcoded_doh && is_hardcoded_doh_domain(&q.qname) {
+                let resp = build_nxdomain_response(&query);
+                let _ = sock_clone.send_to(&resp, peer).await;
+                return;
+            }
+
+            if let Some(rule) = cfg_now.match_rule(&q.qname, "") {
+                if rule.blocked {
+                    let resp = build_nxdomain_response(&query);
+                    let _ = sock_clone.send_to(&resp, peer).await;
+                    return;
+                }
+                if q.qtype == 28 && rule.strip_aaaa {
+                    let resp = build_empty_noerror_response(&query);
+                    let _ = sock_clone.send_to(&resp, peer).await;
+                    return;
+                }
+                if q.qtype == 1 {
+                    if let Some(ref ip_str) = rule.pinned_ip {
+                        if let Ok(ip) = ip_str.trim().parse::<Ipv4Addr>() {
+                            if let Some(resp) = build_a_record_response(&query, ip) {
+                                let _ = sock_clone.send_to(&resp, peer).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cfg_now.proxy.block_metered_updates
+                && CellularCurseConfig::is_metered_update_domain(&q.qname)
+            {
+                let resp = build_nxdomain_response(&query);
+                let _ = sock_clone.send_to(&resp, peer).await;
+                return;
+            }
+
+            let is_client_peer = !peer.ip().is_loopback();
+            let peer_blocks_v6 = cfg_now.ipv6.strip_aaaa_globally
+                || (is_client_peer && cfg_now.effective_block_clients_ipv6())
+                || (!is_client_peer && !cfg_now.ipv6.iphone_ipv6_enabled && !cfg_now.safe_standby);
+
+            // Block AAAA (28) AND HTTPS/SVCB (65/64) records carrying ipv6hint when IPv6 is disabled
+            if peer_blocks_v6 && (q.qtype == 28 || q.qtype == 65 || q.qtype == 64) {
+                let resp = build_empty_noerror_response(&query);
+                let _ = sock_clone.send_to(&resp, peer).await;
+                return;
+            }
+
+            let epoch = DNS_CACHE_EPOCH.load(Ordering::Relaxed);
+            let key = (format!("{epoch}:{}", q.qname), q.qtype);
+            let mut stale_candidate: Option<Vec<u8>> = None;
+            {
+                let guard = cache_clone.read().await;
+                if let Some(entry) = guard.get(&key) {
+                    if Instant::now() < entry.expires_at {
+                        let mut resp = entry.response.clone();
+                        if resp.len() >= 2 && query.len() >= 2 {
+                            resp[0] = query[0];
+                            resp[1] = query[1];
+                        }
+                        let _ = sock_clone.send_to(&resp, peer).await;
+                        return;
+                    } else if cfg_now.dns.serve_stale {
+                        stale_candidate = Some(entry.response.clone());
+                    }
+                }
+            }
+
+            let upstream_resp = forward_upstream(&query, &cfg_now.dns).await;
+
+            if let Some(mut resp) = upstream_resp {
+                if resp.len() >= 12 {
+                    let rcode = resp[3] & 0x0F;
+                    if rcode == 0 || rcode == 3 {
+                        let mut w = cache_clone.write().await;
+                        if w.len() > 2048 {
+                            let now = Instant::now();
+                            w.retain(|_, v| now < v.expires_at);
+                            if w.len() > 2048 {
+                                w.clear();
+                            }
+                        }
+                        let ttl_secs = if rcode == 3 { 15 } else { extract_min_dns_ttl(&resp) };
+                        w.insert(
+                            key,
+                            CacheEntry {
+                                response: resp.clone(),
+                                expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                            },
+                        );
+                    }
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                    let _ = sock_clone.send_to(&resp, peer).await;
+                    return;
+                }
+            }
+
+            if let Some(mut stale) = stale_candidate {
+                if stale.len() >= 2 && query.len() >= 2 {
+                    stale[0] = query[0];
+                    stale[1] = query[1];
+                }
+                let _ = sock_clone.send_to(&stale, peer).await;
+            }
+        });
+    }
+}
+
+async fn forward_udp(query: &[u8], upstream: &str) -> Option<Vec<u8>> {
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.send_to(query, upstream).await.ok()?;
+    let mut resp = vec![0u8; 4096];
+    let recv = tokio::time::timeout(Duration::from_millis(2500), sock.recv_from(&mut resp)).await;
+    if let Ok(Ok((n, _))) = recv {
+        resp.truncate(n);
+        return Some(resp);
+    }
+    None
+}
+
+
+fn build_dns_query(host: &str, qtype: u16) -> Option<Vec<u8>> {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(clean.len() + 24);
+    pkt.extend_from_slice(&[
+        0x4E, 0x50, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    for label in clean.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    Some(pkt)
+}
+
+fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
+    let mut steps = 0usize;
+    while pos < pkt.len() && steps < 128 {
+        steps += 1;
+        let len = pkt[pos];
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            return if pos + 2 <= pkt.len() { Some(pos + 2) } else { None };
+        }
+        pos += 1 + (len as usize);
+        if pos > pkt.len() {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_dns_ip_answers(resp: &[u8]) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    if resp.len() < 12 {
+        return ips;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(resp, pos) else {
+            return ips;
+        };
+        if next + 4 > resp.len() {
+            return ips;
+        }
+        pos = next + 4;
+    }
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(resp, pos) else {
+            break;
+        };
+        if next + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > resp.len() {
+            break;
+        }
+        if rtype == 1 && rdlen == 4 {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                resp[rdata_start],
+                resp[rdata_start + 1],
+                resp[rdata_start + 2],
+                resp[rdata_start + 3],
+            ));
+            if !ip.is_unspecified() && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        } else if rtype == 28 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&resp[rdata_start..rdata_end]);
+            let ip = IpAddr::V6(Ipv6Addr::from(octets));
+            if !ip.is_unspecified() && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        pos = rdata_end;
+    }
+    ips
+}
+
+/// Resolves a hostname directly against configured upstream DNS (DoT/DoH/UDP),
+/// bypassing OS mDNSResponder to prevent proxy/AdGuard deadlocks.
+pub async fn resolve_host_direct(host: &str, dns_cfg: &DnsConfig, include_v6: bool) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    let qtypes: &[u16] = if include_v6 { &[1, 28] } else { &[1] };
+    for &qt in qtypes {
+        let Some(query) = build_dns_query(host, qt) else {
+            continue;
+        };
+        let resp = match forward_upstream(&query, dns_cfg).await {
+            Some(r) => Some(r),
+            None => forward_udp_pair(&query, dns_cfg).await,
+        };
+        if let Some(r) = resp {
+            for ip in parse_dns_ip_answers(&r) {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    ips
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dns_aaaa_query_and_builds_empty_noerror() {
+        let pkt: Vec<u8> = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
+            0x03, b'c', b'o', b'm', 0x00,
+            0x00, 0x1c, 0x00, 0x01,
+        ];
+        let q = parse_dns_question(&pkt).expect("valid dns query");
+        assert_eq!(q.qname, "example.com");
+        assert_eq!(q.qtype, 28);
+        let resp = build_empty_noerror_response(&pkt);
+        assert_eq!(resp[0], 0x12);
+        assert_eq!(resp[1], 0x34);
+        assert_eq!(resp[2] & 0x80, 0x80);
+    }
+
+    #[test]
+    fn builds_pinned_a_record_response() {
+        let pkt: Vec<u8> = vec![
+            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
+            0x03, b'c', b'o', b'm', 0x00,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        let resp = build_a_record_response(&pkt, Ipv4Addr::new(1, 2, 3, 4)).expect("a record");
+        assert_eq!(resp[0], 0xAB);
+        assert_eq!(resp[1], 0xCD);
+        assert_eq!(resp[7], 1);
+        assert_eq!(&resp[resp.len() - 4..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn parses_doh_urls_correctly() {
+        assert_eq!(
+            parse_doh_url("https://1.1.1.1/dns-query"),
+            Some(("1.1.1.1".to_string(), 443, "/dns-query".to_string()))
+        );
+        assert_eq!(
+            parse_doh_url("https://dns.google:8443/resolve"),
+            Some(("dns.google".to_string(), 8443, "/resolve".to_string()))
+        );
+        assert_eq!(
+            parse_doh_url("https://[2606:4700:4700::1111]/dns-query"),
+            Some((
+                "2606:4700:4700::1111".to_string(),
+                443,
+                "/dns-query".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn decodes_http_doh_responses_plain_and_chunked() {
+        let wire = vec![0xAA; 20];
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n\r\n".to_vec();
+        raw.extend_from_slice(&wire);
+        assert_eq!(decode_http_dns_response(&raw), Some(wire.clone()));
+
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n".to_vec();
+        chunked.extend_from_slice(&wire);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(decode_http_dns_response(&chunked), Some(wire));
+    }
+
+    #[cfg(feature = "encrypted-dns")]
+    #[test]
+    fn builds_rustls_client_config_successfully() {
+        let cfg = build_rustls_client_config(vec![b"dot".to_vec()]);
+        assert!(cfg.is_some());
+    }
+}

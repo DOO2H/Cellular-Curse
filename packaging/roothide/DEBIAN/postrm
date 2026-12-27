@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+detect_jbroot() {
+    if [ -n "${JBROOT:-}" ] && [ -d "$JBROOT" ]; then echo "$JBROOT"; return; fi
+    for cand in /var/containers/Bundle/Application/.jbroot-*; do
+        if [ -d "$cand" ]; then echo "$cand"; return; fi
+    done
+    if [ -d "/var/jb" ]; then echo "/var/jb"; return; fi
+    echo ""
+}
+
+JB="$(detect_jbroot)"
+if [ -z "$JB" ]; then exit 0; fi
+
+case "${1:-remove}" in
+    remove|purge)
+        for u in "$JB/usr/bin/uicache" "$JB/bin/uicache"; do
+            if [ -x "$u" ]; then
+                "$u" -u "$JB/Applications/CellularCurse.app" 2>/dev/null || true
+                break
+            fi
+        done
+        ;;
+esac
+
+exit 0

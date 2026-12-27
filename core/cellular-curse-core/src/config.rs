@@ -1,0 +1,762 @@
+use crate::obfuscation::{ObfuscationConfig, ObfuscationProfile};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_CONFIG_PATH: &str = "/var/jb/etc/cellular-curse/config.toml";
+pub const MIN_THROTTLE_BPS: u64 = 1;
+pub const MAX_THROTTLE_BPS: u64 = 50 * 1024 * 1024;
+
+/// Detects active jailbreak root prefix: supports Dopamine RootHide (.jbroot-*),
+/// explicit JBROOT env var, executable prefix inference, and Rootless (/var/jb) fallback.
+pub fn detect_jbroot() -> String {
+    if let Ok(env_root) = std::env::var("JBROOT") {
+        let trimmed = env_root.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy();
+        for marker in ["/usr/libexec/", "/usr/bin/", "/Applications/"] {
+            if let Some(idx) = s.find(marker) {
+                let prefix = &s[..idx];
+                if !prefix.is_empty() && prefix != "/" {
+                    return prefix.to_string();
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/var/containers/Bundle/Application") {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(".jbroot-") {
+                    return entry.path().to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+    "/var/jb".to_string()
+}
+
+pub fn default_config_path() -> PathBuf {
+    let root = detect_jbroot();
+    PathBuf::from(format!("{root}/etc/cellular-curse/config.toml"))
+}
+
+pub fn legacy_config_path() -> PathBuf {
+    let root = detect_jbroot();
+    PathBuf::from(format!("{root}/etc/netpulse/config.toml"))
+}
+
+pub fn default_pf_rules_path() -> PathBuf {
+    let root = detect_jbroot();
+    PathBuf::from(format!("{root}/var/log/cellular-curse/pf-anchor.conf"))
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AntiDpiMode {
+    Off,
+    TlsRecordSplit,
+    TlsMultiSplit,
+    TcpFragment,
+    Aggressive,
+}
+
+impl Default for AntiDpiMode {
+    fn default() -> Self {
+        AntiDpiMode::TlsRecordSplit
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JitterMode {
+    Uniform,
+    Gaussian,
+    Burst,
+}
+
+impl Default for JitterMode {
+    fn default() -> Self {
+        JitterMode::Uniform
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostRule {
+    pub target: String,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default)]
+    pub download_bps: Option<u64>,
+    #[serde(default)]
+    pub upload_bps: Option<u64>,
+    #[serde(default)]
+    pub download_jitter_ms: u32,
+    #[serde(default)]
+    pub upload_jitter_ms: u32,
+    #[serde(default)]
+    pub jitter_mode: JitterMode,
+    #[serde(default)]
+    pub strict_keep_alive: bool,
+    #[serde(default)]
+    pub pinned_ip: Option<String>,
+    #[serde(default)]
+    pub strip_aaaa: bool,
+    #[serde(default)]
+    pub bypass_antidpi: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DevicePolicy {
+    pub client_ip: String,
+    pub download_bps: Option<u64>,
+    pub upload_bps: Option<u64>,
+    pub frozen: bool,
+    pub blocked: bool,
+    pub strict_keep_alive: bool,
+}
+
+impl DevicePolicy {
+    pub fn is_empty(&self) -> bool {
+        self.download_bps.is_none()
+            && self.upload_bps.is_none()
+            && !self.frozen
+            && !self.blocked
+            && !self.strict_keep_alive
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub strict_proxy_enabled: bool,
+    pub system_proxy_enabled: bool,
+    pub transparent_port: u16,
+    pub http_proxy_port: u16,
+    pub socks5_port: u16,
+    pub hotspot_interface: String,
+    pub uplink_interface: String,
+    pub client_isolation: bool,
+    pub block_quic_udp443: bool,
+    pub block_metered_updates: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            strict_proxy_enabled: false,
+            system_proxy_enabled: false,
+            transparent_port: 10800,
+            http_proxy_port: 10808,
+            socks5_port: 10809,
+            hotspot_interface: "bridge100".to_string(),
+            uplink_interface: "auto".to_string(),
+            client_isolation: false,
+            block_quic_udp443: false,
+            block_metered_updates: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AntiDpiConfig {
+    pub enabled_iphone: bool,
+    pub enabled_clients: bool,
+    pub mode: AntiDpiMode,
+    pub split_pos: usize,
+    pub split_delay_ms: u64,
+    pub http_host_split: bool,
+    pub fake_ttl_enabled: bool,
+    pub fake_ttl_value: u8,
+}
+
+impl Default for AntiDpiConfig {
+    fn default() -> Self {
+        Self {
+            enabled_iphone: true,
+            enabled_clients: true,
+            mode: AntiDpiMode::TlsRecordSplit,
+            split_pos: 2,
+            split_delay_ms: 0,
+            http_host_split: true,
+            fake_ttl_enabled: false,
+            fake_ttl_value: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtlConfig {
+    pub custom_iphone_ttl_enabled: bool,
+    pub iphone_ttl: u8,
+    pub custom_clients_ttl_enabled: bool,
+    pub clients_ttl: u8,
+    pub split_ttl_enabled: bool,
+    pub split_ttl_first_packet: u8,
+}
+
+impl Default for TtlConfig {
+    fn default() -> Self {
+        Self {
+            custom_iphone_ttl_enabled: false,
+            iphone_ttl: 64,
+            custom_clients_ttl_enabled: true,
+            clients_ttl: 64,
+            split_ttl_enabled: false,
+            split_ttl_first_packet: 65,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ipv6Config {
+    pub iphone_ipv6_enabled: bool,
+    pub clients_ipv6_enabled: bool,
+    pub nat64_safety_guard: bool,
+    /// When enabled, overrides `nat64_safety_guard` and enforces full iPhone IPv6 lockdown
+    /// across PF (TCP/UDP/ICMPv6), ND6 interface flags, DNS AAAA/HTTPS stripping, and upstream dialing.
+    pub force_block_ipv6_override: bool,
+    pub fast_reject: bool,
+    pub strip_aaaa_globally: bool,
+}
+
+impl Default for Ipv6Config {
+    fn default() -> Self {
+        Self {
+            iphone_ipv6_enabled: true,
+            clients_ipv6_enabled: true,
+            nat64_safety_guard: true,
+            force_block_ipv6_override: false,
+            fast_reject: true,
+            strip_aaaa_globally: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    pub anti_lockscreen_throttle: bool,
+    pub priority_qos: bool,
+    pub tcp_nodelay: bool,
+    pub ack_priority: bool,
+    pub keepalive_idle_secs: i32,
+    pub keepalive_interval_secs: i32,
+    pub keepalive_count: i32,
+    pub rcvbuf_fast_bytes: i32,
+    pub sndbuf_fast_bytes: i32,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            anti_lockscreen_throttle: true,
+            priority_qos: true,
+            tcp_nodelay: true,
+            ack_priority: true,
+            keepalive_idle_secs: 15,
+            keepalive_interval_secs: 5,
+            keepalive_count: 5,
+            rcvbuf_fast_bytes: 524_288,
+            sndbuf_fast_bytes: 524_288,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsUpstreamMode {
+    Udp,
+    Dot,
+    Doh,
+}
+
+impl Default for DnsUpstreamMode {
+    fn default() -> Self {
+        DnsUpstreamMode::Dot
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsConfig {
+    pub enabled: bool,
+    pub listen_port: u16,
+    pub upstream_mode: DnsUpstreamMode,
+    pub upstream_primary: String,
+    pub upstream_secondary: String,
+    pub dot_primary: String,
+    pub dot_sni: String,
+    pub dot_secondary: String,
+    pub dot_secondary_sni: String,
+    pub doh_url: String,
+    pub doh_sni: String,
+    pub fallback_to_udp: bool,
+    pub serve_stale: bool,
+    pub block_hardcoded_doh: bool,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_port: 10553,
+            upstream_mode: DnsUpstreamMode::Dot,
+            upstream_primary: "1.1.1.1:53".to_string(),
+            upstream_secondary: "8.8.8.8:53".to_string(),
+            dot_primary: "1.1.1.1:853".to_string(),
+            dot_sni: "cloudflare-dns.com".to_string(),
+            dot_secondary: "8.8.8.8:853".to_string(),
+            dot_secondary_sni: "dns.google".to_string(),
+            doh_url: "https://1.1.1.1/dns-query".to_string(),
+            doh_sni: "cloudflare-dns.com".to_string(),
+            fallback_to_udp: true,
+            serve_stale: true,
+            block_hardcoded_doh: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub api_bind_addr: String,
+    pub api_port: u16,
+    pub allow_lan_dashboard: bool,
+    pub lan_password: String,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            api_bind_addr: "127.0.0.1".to_string(),
+            api_port: 8899,
+            allow_lan_dashboard: false,
+            lan_password: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CellularCurseConfig {
+    pub safe_standby: bool,
+    pub deadman_switch_secs: u64,
+    pub proxy: ProxyConfig,
+    pub antidpi: AntiDpiConfig,
+    pub obfuscation: ObfuscationConfig,
+    pub ttl: TtlConfig,
+    pub ipv6: Ipv6Config,
+    pub performance: PerformanceConfig,
+    pub dns: DnsConfig,
+    pub ui: UiConfig,
+    pub rules: HashMap<String, HostRule>,
+    pub device_policies: HashMap<String, DevicePolicy>,
+    pub bypass_domains: Vec<String>,
+}
+
+impl Default for CellularCurseConfig {
+    fn default() -> Self {
+        Self {
+            safe_standby: false,
+            deadman_switch_secs: 0,
+            proxy: ProxyConfig::default(),
+            antidpi: AntiDpiConfig::default(),
+            obfuscation: ObfuscationConfig::default(),
+            ttl: TtlConfig::default(),
+            ipv6: Ipv6Config::default(),
+            performance: PerformanceConfig::default(),
+            dns: DnsConfig::default(),
+            ui: UiConfig::default(),
+            rules: HashMap::new(),
+            device_policies: HashMap::new(),
+            bypass_domains: vec![
+                "push.apple.com".to_string(),
+                "init.push.apple.com".to_string(),
+                "captive.apple.com".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LintWarning {
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
+impl CellularCurseConfig {
+    pub fn load_or_default(path: &Path) -> Self {
+        let candidate = if path.exists() {
+            path.to_path_buf()
+        } else {
+            let legacy = legacy_config_path();
+            if legacy.exists() {
+                legacy
+            } else {
+                path.to_path_buf()
+            }
+        };
+        match fs::read_to_string(&candidate) {
+            Ok(text) => match toml::from_str::<CellularCurseConfig>(&text) {
+                Ok(mut cfg) => {
+                    cfg.sanitize();
+                    cfg
+                }
+                Err(e) => {
+                    eprintln!("[cellular-curse-config] parse error ({e}); using default config");
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+        }
+        let encoded =
+            toml::to_string_pretty(self).map_err(|e| format!("toml serialize failed: {e}"))?;
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, &encoded).map_err(|e| format!("write temp config failed: {e}"))?;
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("rename config failed: {e}")
+        })
+    }
+
+    /// True if iPhone IPv6 should actually be blocked right now, taking `nat64_safety_guard`
+    /// and the explicit `force_block_ipv6_override` switch into account.
+    pub fn effective_block_iphone_ipv6(&self, nat64_detected: bool) -> bool {
+        if self.safe_standby || self.ipv6.iphone_ipv6_enabled {
+            return false;
+        }
+        if self.ipv6.force_block_ipv6_override {
+            return true;
+        }
+        !(self.ipv6.nat64_safety_guard && nat64_detected)
+    }
+
+    /// True if connected hotspot/LAN clients IPv6 should actually be blocked right now.
+    pub fn effective_block_clients_ipv6(&self) -> bool {
+        !self.safe_standby && !self.ipv6.clients_ipv6_enabled
+    }
+
+    /// True if the NAT64 guard is actively holding back the user's request to disable iPhone IPv6.
+    pub fn nat64_guard_holding_iphone_ipv6(&self, nat64_detected: bool) -> bool {
+        !self.safe_standby
+            && !self.ipv6.iphone_ipv6_enabled
+            && nat64_detected
+            && self.ipv6.nat64_safety_guard
+            && !self.ipv6.force_block_ipv6_override
+    }
+
+    /// Applies one of the built-in Cellular Curse operational presets.
+    pub fn apply_preset(&mut self, preset: &str) -> Result<String, String> {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "balanced" => {
+                self.safe_standby = false;
+                self.antidpi.enabled_iphone = true;
+                self.antidpi.enabled_clients = true;
+                self.antidpi.mode = AntiDpiMode::TlsRecordSplit;
+                self.antidpi.split_pos = 2;
+                self.antidpi.split_delay_ms = 0;
+                self.antidpi.fake_ttl_enabled = false;
+                self.obfuscation.enabled = false;
+                self.obfuscation.profile = ObfuscationProfile::Off;
+                self.ipv6.iphone_ipv6_enabled = true;
+                self.ipv6.clients_ipv6_enabled = true;
+                self.ipv6.strip_aaaa_globally = false;
+                self.ipv6.force_block_ipv6_override = false;
+                self.proxy.block_quic_udp443 = false;
+                self.performance.tcp_nodelay = true;
+                self.performance.priority_qos = true;
+                self.performance.ack_priority = true;
+                self.sanitize();
+                Ok("تم تطبيق الوضع المتوازن (Balanced).".to_string())
+            }
+            "stealth_antidpi" => {
+                self.safe_standby = false;
+                self.antidpi.enabled_iphone = true;
+                self.antidpi.enabled_clients = true;
+                self.antidpi.mode = AntiDpiMode::TlsMultiSplit;
+                self.antidpi.split_pos = 2;
+                self.antidpi.split_delay_ms = 4;
+                self.antidpi.http_host_split = true;
+                self.obfuscation.enabled = true;
+                self.obfuscation.profile = ObfuscationProfile::StealthTls;
+                self.obfuscation.min_chunk_bytes = 3;
+                self.obfuscation.max_chunk_bytes = 24;
+                self.obfuscation.tcp_mss_clamp = 1280;
+                self.obfuscation.randomize_http_headers = true;
+                self.obfuscation.jitter_micros = 1500;
+                self.proxy.block_quic_udp443 = true;
+                self.dns.enabled = true;
+                self.dns.upstream_mode = DnsUpstreamMode::Dot;
+                self.dns.block_hardcoded_doh = true;
+                self.sanitize();
+                Ok("تم تطبيق وضع التخفّي وكسر الفحص (Stealth Anti-DPI).".to_string())
+            }
+            "ipv4_lockdown" => {
+                self.safe_standby = false;
+                self.ipv6.iphone_ipv6_enabled = false;
+                self.ipv6.clients_ipv6_enabled = false;
+                self.ipv6.strip_aaaa_globally = true;
+                self.ipv6.fast_reject = true;
+                self.proxy.block_quic_udp443 = true;
+                self.dns.enabled = true;
+                self.dns.block_hardcoded_doh = true;
+                self.sanitize();
+                Ok("تم تطبيق وضع إغلاق IPv6 الكامل وإجبار IPv4 (IPv4 Lockdown).".to_string())
+            }
+            "low_latency_gaming" => {
+                self.safe_standby = false;
+                self.antidpi.enabled_iphone = true;
+                self.antidpi.enabled_clients = true;
+                self.antidpi.mode = AntiDpiMode::TlsRecordSplit;
+                self.antidpi.split_delay_ms = 0;
+                self.obfuscation.enabled = false;
+                self.obfuscation.jitter_micros = 0;
+                self.performance.anti_lockscreen_throttle = true;
+                self.performance.priority_qos = true;
+                self.performance.tcp_nodelay = true;
+                self.performance.ack_priority = true;
+                self.performance.keepalive_idle_secs = 10;
+                self.performance.keepalive_interval_secs = 3;
+                self.performance.keepalive_count = 4;
+                self.performance.rcvbuf_fast_bytes = 1_048_576;
+                self.performance.sndbuf_fast_bytes = 1_048_576;
+                self.sanitize();
+                Ok("تم تطبيق وضع الألعاب وزمن الاستجابة المنخفض (Low Latency).".to_string())
+            }
+            "hotspot_shield" => {
+                self.safe_standby = false;
+                self.proxy.strict_proxy_enabled = true;
+                self.proxy.client_isolation = true;
+                self.proxy.block_metered_updates = true;
+                self.proxy.block_quic_udp443 = true;
+                self.ttl.custom_clients_ttl_enabled = true;
+                self.ttl.clients_ttl = 64;
+                self.ipv6.clients_ipv6_enabled = false;
+                self.ipv6.strip_aaaa_globally = true;
+                self.dns.enabled = true;
+                self.dns.block_hardcoded_doh = true;
+                self.sanitize();
+                Ok("تم تطبيق درع نقطة الاتصال الصارم (Hotspot Shield).".to_string())
+            }
+            other => Err(format!("وضع غير معروف: {other}")),
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.deadman_switch_secs = self.deadman_switch_secs.min(120);
+        self.obfuscation.sanitize();
+        if self.ttl.iphone_ttl == 0 {
+            self.ttl.iphone_ttl = 64;
+        }
+        if self.ttl.clients_ttl == 0 {
+            self.ttl.clients_ttl = 64;
+        }
+        if self.ttl.split_ttl_first_packet == 0 {
+            self.ttl.split_ttl_first_packet = 65;
+        }
+        if self.antidpi.split_pos == 0 {
+            self.antidpi.split_pos = 1;
+        }
+        if self.antidpi.split_pos > 64 {
+            self.antidpi.split_pos = 64;
+        }
+        if self.antidpi.split_delay_ms > 500 {
+            self.antidpi.split_delay_ms = 500;
+        }
+        for rule in self.rules.values_mut() {
+            if let Some(dl) = rule.download_bps {
+                rule.download_bps = Some(dl.clamp(MIN_THROTTLE_BPS, MAX_THROTTLE_BPS));
+            }
+            if let Some(ul) = rule.upload_bps {
+                rule.upload_bps = Some(ul.clamp(MIN_THROTTLE_BPS, MAX_THROTTLE_BPS));
+            }
+            if rule.download_jitter_ms > 2000 {
+                rule.download_jitter_ms = 2000;
+            }
+            if rule.upload_jitter_ms > 2000 {
+                rule.upload_jitter_ms = 2000;
+            }
+        }
+        for (ip, pol) in self.device_policies.iter_mut() {
+            if pol.client_ip.trim().is_empty() {
+                pol.client_ip = ip.clone();
+            }
+            if let Some(dl) = pol.download_bps {
+                pol.download_bps = Some(dl.clamp(MIN_THROTTLE_BPS, MAX_THROTTLE_BPS));
+            }
+            if let Some(ul) = pol.upload_bps {
+                pol.upload_bps = Some(ul.clamp(MIN_THROTTLE_BPS, MAX_THROTTLE_BPS));
+            }
+        }
+        self.device_policies.retain(|_, p| !p.is_empty());
+    }
+
+    pub fn match_rule(&self, host: &str, ip: &str) -> Option<HostRule> {
+        let host_l = host.to_ascii_lowercase();
+        if !host_l.is_empty() {
+            if let Some(r) = self.rules.get(&host_l) {
+                return Some(r.clone());
+            }
+            for (k, v) in &self.rules {
+                let kl = k.to_ascii_lowercase();
+                if host_l == kl || host_l.ends_with(&format!(".{kl}")) {
+                    return Some(v.clone());
+                }
+            }
+        }
+        if !ip.is_empty() {
+            if let Some(r) = self.rules.get(ip) {
+                return Some(r.clone());
+            }
+        }
+        None
+    }
+
+    pub fn is_bypass_domain(&self, host: &str) -> bool {
+        let h = host.to_ascii_lowercase();
+        self.bypass_domains.iter().any(|d| {
+            let dl = d.to_ascii_lowercase();
+            h == dl || h.ends_with(&format!(".{dl}"))
+        })
+    }
+
+    pub fn is_metered_update_domain(host: &str) -> bool {
+        let h = host.to_ascii_lowercase();
+        const PATTERNS: &[&str] = &[
+            "windowsupdate.com",
+            "update.microsoft.com",
+            "download.windowsupdate.com",
+            "delivery.mp.microsoft.com",
+            "swcdn.apple.com",
+            "updates.cdn-apple.com",
+            "steamcontent.com",
+            "epicgames.com",
+            "playstation.net",
+            "xboxlive.com",
+        ];
+        PATTERNS
+            .iter()
+            .any(|p| h == *p || h.ends_with(&format!(".{p}")))
+    }
+
+    pub fn lint(&self, nat64_detected: bool) -> Vec<LintWarning> {
+        let mut warnings = Vec::new();
+        if nat64_detected && !self.ipv6.iphone_ipv6_enabled {
+            if self.ipv6.force_block_ipv6_override {
+                warnings.push(LintWarning {
+                    severity: "critical".to_string(),
+                    code: "NAT64_FORCE_OVERRIDE".to_string(),
+                    message: "تم تفعيل تجاوز حماية NAT64 مع شبكة IPv6-only: تم فرض حظر IPv6 على الآيفون وقد ينقطع الاتصال على هذه الشريحة.".to_string(),
+                });
+            } else if self.ipv6.nat64_safety_guard {
+                warnings.push(LintWarning {
+                    severity: "warning".to_string(),
+                    code: "NAT64_GUARD_HOLDING".to_string(),
+                    message: "حماية NAT64 تمنع حظر IPv6 للآيفون حالياً لحماية اتصال الشريحة؛ فعّل خيار «تجاوز حماية NAT64» إذا أردت فرض الحظر بالقوة.".to_string(),
+                });
+            } else {
+                warnings.push(LintWarning {
+                    severity: "critical".to_string(),
+                    code: "NAT64_IPV6_CONFLICT".to_string(),
+                    message: "تم رصد شبكة NAT64/IPv6-only: إيقاف IPv6 على الشريحة قد يقطع الاتصال.".to_string(),
+                });
+            }
+        }
+        for (key, rule) in &self.rules {
+            let lower = key.to_ascii_lowercase();
+            if (lower == "1.1.1.1" || lower == "8.8.8.8" || lower.contains("dns"))
+                && (rule.blocked
+                    || rule.download_bps.map(|v| v < 1024).unwrap_or(false)
+                    || rule.upload_bps.map(|v| v < 1024).unwrap_or(false))
+            {
+                warnings.push(LintWarning {
+                    severity: "warning".to_string(),
+                    code: "DNS_THROTTLE_RISK".to_string(),
+                    message: format!("تقييد أو حظر خادم DNS ({key}) قد يبطئ فتح جميع المواقع."),
+                });
+            }
+            if rule.blocked && rule.strict_keep_alive {
+                warnings.push(LintWarning {
+                    severity: "warning".to_string(),
+                    code: "BLOCK_AND_KEEPALIVE".to_string(),
+                    message: format!("الهدف ({key}) يجمع بين الحظر والمحافظة الصارمة؛ سيسود الحظر."),
+                });
+            }
+        }
+        if self.antidpi.fake_ttl_enabled && self.antidpi.fake_ttl_value < 2 {
+            warnings.push(LintWarning {
+                severity: "warning".to_string(),
+                code: "FAKE_TTL_TOO_LOW".to_string(),
+                message: "قيمة Fake TTL أقل من 2 قد تسقط قبل الوصول لجهاز الفحص.".to_string(),
+            });
+        }
+        warnings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_roundtrips_toml() {
+        let mut cfg = CellularCurseConfig::default();
+        cfg.device_policies.insert(
+            "172.20.10.2".to_string(),
+            DevicePolicy {
+                client_ip: "172.20.10.2".to_string(),
+                download_bps: Some(1),
+                upload_bps: Some(50 * 1024 * 1024),
+                frozen: false,
+                blocked: false,
+                strict_keep_alive: true,
+            },
+        );
+        let s = toml::to_string_pretty(&cfg).expect("toml serialize");
+        let parsed: CellularCurseConfig = toml::from_str(&s).expect("toml parse");
+        assert_eq!(parsed.proxy.transparent_port, 10800);
+        assert_eq!(parsed.ttl.clients_ttl, 64);
+        assert!(!parsed.ipv6.force_block_ipv6_override);
+        assert!(parsed.ipv6.nat64_safety_guard);
+    }
+
+    #[test]
+    fn nat64_guard_and_override_behave_as_expected() {
+        let mut cfg = CellularCurseConfig::default();
+        cfg.ipv6.iphone_ipv6_enabled = false;
+        cfg.ipv6.nat64_safety_guard = true;
+        cfg.ipv6.force_block_ipv6_override = false;
+        assert!(!cfg.effective_block_iphone_ipv6(true));
+        assert!(cfg.nat64_guard_holding_iphone_ipv6(true));
+        assert!(cfg.effective_block_iphone_ipv6(false));
+
+        cfg.ipv6.force_block_ipv6_override = true;
+        assert!(cfg.effective_block_iphone_ipv6(true));
+        assert!(!cfg.nat64_guard_holding_iphone_ipv6(true));
+    }
+
+    #[test]
+    fn presets_apply_cleanly() {
+        let mut cfg = CellularCurseConfig::default();
+        for name in ["balanced", "stealth_antidpi", "ipv4_lockdown", "low_latency_gaming", "hotspot_shield"] {
+            assert!(cfg.apply_preset(name).is_ok());
+        }
+        assert!(cfg.apply_preset("nonexistent").is_err());
+    }
+}

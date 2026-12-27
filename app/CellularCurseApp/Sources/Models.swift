@@ -1,0 +1,473 @@
+import Foundation
+
+struct LogEntry: Codable, Identifiable {
+    var id: UInt64 { seq }
+    var seq: UInt64
+    var timestamp_unix: UInt64
+    var level: String
+    var category: String
+    var gateway: String
+    var title: String
+    var details: String
+}
+
+struct GatewayStatus: Codable, Identifiable {
+    var id: String
+    var name: String
+    var bind_addr: String
+    var protocol_name: String
+    var active: Bool
+    var detail: String
+    var connections_served: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, bind_addr, active, detail, connections_served
+        case protocol_name = "protocol"
+    }
+}
+
+struct DevicePolicy: Codable, Equatable {
+    var client_ip: String
+    var download_bps: UInt64?
+    var upload_bps: UInt64?
+    var frozen: Bool
+    var blocked: Bool
+    var strict_keep_alive: Bool
+}
+
+struct DeviceSummary: Codable, Identifiable {
+    var id: String { client_ip }
+    var client_ip: String
+    var label: String
+    var active_connections: Int
+    var total_connections: Int
+    var bytes_down: UInt64
+    var bytes_up: UInt64
+    var last_seen: UInt64
+    var frozen: Bool
+    var blocked: Bool
+    var strict_keep_alive: Bool
+    var download_bps: UInt64?
+    var upload_bps: UInt64?
+}
+
+struct Ipv6EnforcementStatus: Codable, Equatable {
+    var iphone_blocked_effective: Bool
+    var clients_blocked_effective: Bool
+    var nat64_guard_holding: Bool
+    var force_override_active: Bool
+    var pf_anchor_loaded: Bool
+    var pf_active_anchor: String
+    var uplink_iface: String
+    var uplink_nd6_disabled: Bool
+    var hotspot_iface: String
+    var hotspot_nd6_disabled: Bool
+    var uplink_global_v6_addrs: [String]
+    var hotspot_global_v6_addrs: [String]
+    var summary_ar: String
+
+    init(
+        iphone_blocked_effective: Bool = false,
+        clients_blocked_effective: Bool = false,
+        nat64_guard_holding: Bool = false,
+        force_override_active: Bool = false,
+        pf_anchor_loaded: Bool = false,
+        pf_active_anchor: String = "",
+        uplink_iface: String = "",
+        uplink_nd6_disabled: Bool = false,
+        hotspot_iface: String = "bridge100",
+        hotspot_nd6_disabled: Bool = false,
+        uplink_global_v6_addrs: [String] = [],
+        hotspot_global_v6_addrs: [String] = [],
+        summary_ar: String = ""
+    ) {
+        self.iphone_blocked_effective = iphone_blocked_effective
+        self.clients_blocked_effective = clients_blocked_effective
+        self.nat64_guard_holding = nat64_guard_holding
+        self.force_override_active = force_override_active
+        self.pf_anchor_loaded = pf_anchor_loaded
+        self.pf_active_anchor = pf_active_anchor
+        self.uplink_iface = uplink_iface
+        self.uplink_nd6_disabled = uplink_nd6_disabled
+        self.hotspot_iface = hotspot_iface
+        self.hotspot_nd6_disabled = hotspot_nd6_disabled
+        self.uplink_global_v6_addrs = uplink_global_v6_addrs
+        self.hotspot_global_v6_addrs = hotspot_global_v6_addrs
+        self.summary_ar = summary_ar
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        iphone_blocked_effective = try c.decodeIfPresent(Bool.self, forKey: .iphone_blocked_effective) ?? false
+        clients_blocked_effective = try c.decodeIfPresent(Bool.self, forKey: .clients_blocked_effective) ?? false
+        nat64_guard_holding = try c.decodeIfPresent(Bool.self, forKey: .nat64_guard_holding) ?? false
+        force_override_active = try c.decodeIfPresent(Bool.self, forKey: .force_override_active) ?? false
+        pf_anchor_loaded = try c.decodeIfPresent(Bool.self, forKey: .pf_anchor_loaded) ?? false
+        pf_active_anchor = try c.decodeIfPresent(String.self, forKey: .pf_active_anchor) ?? ""
+        uplink_iface = try c.decodeIfPresent(String.self, forKey: .uplink_iface) ?? ""
+        uplink_nd6_disabled = try c.decodeIfPresent(Bool.self, forKey: .uplink_nd6_disabled) ?? false
+        hotspot_iface = try c.decodeIfPresent(String.self, forKey: .hotspot_iface) ?? "bridge100"
+        hotspot_nd6_disabled = try c.decodeIfPresent(Bool.self, forKey: .hotspot_nd6_disabled) ?? false
+        uplink_global_v6_addrs = try c.decodeIfPresent([String].self, forKey: .uplink_global_v6_addrs) ?? []
+        hotspot_global_v6_addrs = try c.decodeIfPresent([String].self, forKey: .hotspot_global_v6_addrs) ?? []
+        summary_ar = try c.decodeIfPresent(String.self, forKey: .summary_ar) ?? ""
+    }
+}
+
+struct DaemonSnapshot: Codable {
+    var version: String
+    var uptime_secs: UInt64
+    var bypass_until_unix: UInt64
+    var total_bytes_up: UInt64
+    var total_bytes_down: UInt64
+    var active_connections: Int
+    var deadman: DeadManStatus
+    var last_pf_message: String
+    var lint_warnings: [LintWarning]
+    var config: CellularCurseConfig
+    var capabilities: CapabilityReport
+    var connections: [ConnectionRecord]
+    var devices: [DeviceSummary]
+    var gateways: [GatewayStatus]
+    var logs: [LogEntry]
+    var total_log_count: UInt64
+    var error_log_count: UInt64
+    var last_speedtest: SpeedTriggerReport?
+    var ipv6_status: Ipv6EnforcementStatus
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.0.0"
+        uptime_secs = try c.decodeIfPresent(UInt64.self, forKey: .uptime_secs) ?? 0
+        bypass_until_unix = try c.decodeIfPresent(UInt64.self, forKey: .bypass_until_unix) ?? 0
+        total_bytes_up = try c.decodeIfPresent(UInt64.self, forKey: .total_bytes_up) ?? 0
+        total_bytes_down = try c.decodeIfPresent(UInt64.self, forKey: .total_bytes_down) ?? 0
+        active_connections = try c.decodeIfPresent(Int.self, forKey: .active_connections) ?? 0
+        deadman = try c.decode(DeadManStatus.self, forKey: .deadman)
+        last_pf_message = try c.decodeIfPresent(String.self, forKey: .last_pf_message) ?? ""
+        lint_warnings = try c.decodeIfPresent([LintWarning].self, forKey: .lint_warnings) ?? []
+        config = try c.decode(CellularCurseConfig.self, forKey: .config)
+        capabilities = try c.decode(CapabilityReport.self, forKey: .capabilities)
+        connections = try c.decodeIfPresent([ConnectionRecord].self, forKey: .connections) ?? []
+        devices = try c.decodeIfPresent([DeviceSummary].self, forKey: .devices) ?? []
+        gateways = try c.decodeIfPresent([GatewayStatus].self, forKey: .gateways) ?? []
+        logs = try c.decodeIfPresent([LogEntry].self, forKey: .logs) ?? []
+        total_log_count = try c.decodeIfPresent(UInt64.self, forKey: .total_log_count) ?? UInt64(logs.count)
+        error_log_count = try c.decodeIfPresent(UInt64.self, forKey: .error_log_count) ?? 0
+        last_speedtest = try c.decodeIfPresent(SpeedTriggerReport.self, forKey: .last_speedtest)
+        ipv6_status = try c.decodeIfPresent(Ipv6EnforcementStatus.self, forKey: .ipv6_status) ?? Ipv6EnforcementStatus()
+    }
+}
+
+struct DeadManStatus: Codable {
+    var pending: Bool
+    var remaining_secs: UInt64
+}
+
+struct LintWarning: Codable, Identifiable {
+    var id: String { code + message }
+    var severity: String
+    var code: String
+    var message: String
+}
+
+struct CapabilityReport: Codable {
+    var hw_machine: String
+    var os_version: String
+    var target_os: String
+    var has_pdp_ip0: Bool
+    var has_bridge100: Bool
+    var detected_uplink: String
+    var utun_ok: Bool
+    var pf_dev_ok: Bool
+    var raw_hdrincl_ok: Bool
+    var bound_if_v4_ok: Bool
+    var bound_if_v6_ok: Bool
+    var nat64_v4_found: Bool
+    var nat64_v6_found: Bool
+    var nat64_v6_sample: String
+    var sc_ok: Bool?
+    var sc_write_ok: Bool?
+}
+
+struct GeoInfo: Codable {
+    var country_code: String
+    var country_ar: String
+    var org: String
+    var asn: UInt32
+}
+
+struct ConnectionRecord: Codable, Identifiable {
+    var id: UInt64
+    var client_ip: String
+    var target_host: String
+    var target_ip: String
+    var target_port: UInt16
+    var mode: String
+    var gateway: String
+    var geo: GeoInfo
+    var bytes_up: UInt64
+    var bytes_down: UInt64
+    var srtt_ms: UInt32
+    var active: Bool
+    var frozen: Bool
+    var strict_keep_alive: Bool
+    var download_bps: UInt64?
+    var upload_bps: UInt64?
+    var features_applied: [String]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        client_ip = try c.decode(String.self, forKey: .client_ip)
+        target_host = try c.decode(String.self, forKey: .target_host)
+        target_ip = try c.decode(String.self, forKey: .target_ip)
+        target_port = try c.decode(UInt16.self, forKey: .target_port)
+        mode = try c.decode(String.self, forKey: .mode)
+        gateway = try c.decodeIfPresent(String.self, forKey: .gateway) ?? mode
+        geo = try c.decode(GeoInfo.self, forKey: .geo)
+        bytes_up = try c.decodeIfPresent(UInt64.self, forKey: .bytes_up) ?? 0
+        bytes_down = try c.decodeIfPresent(UInt64.self, forKey: .bytes_down) ?? 0
+        srtt_ms = try c.decodeIfPresent(UInt32.self, forKey: .srtt_ms) ?? 0
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        frozen = try c.decodeIfPresent(Bool.self, forKey: .frozen) ?? false
+        strict_keep_alive = try c.decodeIfPresent(Bool.self, forKey: .strict_keep_alive) ?? false
+        download_bps = try c.decodeIfPresent(UInt64.self, forKey: .download_bps)
+        upload_bps = try c.decodeIfPresent(UInt64.self, forKey: .upload_bps)
+        features_applied = try c.decodeIfPresent([String].self, forKey: .features_applied) ?? []
+    }
+}
+
+struct EndpointProbe: Codable, Identifiable {
+    var id: String { label + host }
+    var label: String
+    var host: String
+    var ok: Bool
+    var connect_ms: Double
+    var throughput_mbps: Double
+    var bytes_received: Int
+    var error: String?
+}
+
+struct SpeedTriggerReport: Codable {
+    var radio_warmup_streams: Int
+    var radio_warmup_ms: Double
+    var loopback_engine_mbps: Double
+    var probes: [EndpointProbe]
+    var throttle_hint_ar: String
+}
+
+struct HostRule: Codable, Identifiable, Equatable {
+    var id: String { target }
+    var target: String
+    var blocked: Bool
+    var download_bps: UInt64?
+    var upload_bps: UInt64?
+    var download_jitter_ms: UInt32
+    var upload_jitter_ms: UInt32
+    var jitter_mode: String
+    var strict_keep_alive: Bool
+    var pinned_ip: String?
+    var strip_aaaa: Bool
+    var bypass_antidpi: Bool
+}
+
+struct ProxyConfig: Codable, Equatable {
+    var strict_proxy_enabled: Bool
+    var system_proxy_enabled: Bool
+    var transparent_port: UInt16
+    var http_proxy_port: UInt16
+    var socks5_port: UInt16
+    var hotspot_interface: String
+    var uplink_interface: String
+    var client_isolation: Bool
+    var block_quic_udp443: Bool
+    var block_metered_updates: Bool
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        strict_proxy_enabled = try c.decodeIfPresent(Bool.self, forKey: .strict_proxy_enabled) ?? false
+        system_proxy_enabled = try c.decodeIfPresent(Bool.self, forKey: .system_proxy_enabled) ?? false
+        transparent_port = try c.decodeIfPresent(UInt16.self, forKey: .transparent_port) ?? 10800
+        http_proxy_port = try c.decodeIfPresent(UInt16.self, forKey: .http_proxy_port) ?? 10808
+        socks5_port = try c.decodeIfPresent(UInt16.self, forKey: .socks5_port) ?? 10809
+        hotspot_interface = try c.decodeIfPresent(String.self, forKey: .hotspot_interface) ?? "bridge100"
+        uplink_interface = try c.decodeIfPresent(String.self, forKey: .uplink_interface) ?? "auto"
+        client_isolation = try c.decodeIfPresent(Bool.self, forKey: .client_isolation) ?? false
+        block_quic_udp443 = try c.decodeIfPresent(Bool.self, forKey: .block_quic_udp443) ?? false
+        block_metered_updates = try c.decodeIfPresent(Bool.self, forKey: .block_metered_updates) ?? false
+    }
+}
+
+struct ObfuscationConfig: Codable, Equatable {
+    var enabled: Bool
+    var profile: String
+    var min_chunk_bytes: Int
+    var max_chunk_bytes: Int
+    var tcp_mss_clamp: UInt16
+    var randomize_http_headers: Bool
+    var jitter_micros: UInt32
+
+    init(
+        enabled: Bool = false,
+        profile: String = "off",
+        min_chunk_bytes: Int = 2,
+        max_chunk_bytes: Int = 24,
+        tcp_mss_clamp: UInt16 = 1280,
+        randomize_http_headers: Bool = false,
+        jitter_micros: UInt32 = 0
+    ) {
+        self.enabled = enabled
+        self.profile = profile
+        self.min_chunk_bytes = min_chunk_bytes
+        self.max_chunk_bytes = max_chunk_bytes
+        self.tcp_mss_clamp = tcp_mss_clamp
+        self.randomize_http_headers = randomize_http_headers
+        self.jitter_micros = jitter_micros
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? "off"
+        min_chunk_bytes = try c.decodeIfPresent(Int.self, forKey: .min_chunk_bytes) ?? 2
+        max_chunk_bytes = try c.decodeIfPresent(Int.self, forKey: .max_chunk_bytes) ?? 24
+        tcp_mss_clamp = try c.decodeIfPresent(UInt16.self, forKey: .tcp_mss_clamp) ?? 1280
+        randomize_http_headers = try c.decodeIfPresent(Bool.self, forKey: .randomize_http_headers) ?? false
+        jitter_micros = try c.decodeIfPresent(UInt32.self, forKey: .jitter_micros) ?? 0
+    }
+}
+
+struct AntiDpiConfig: Codable, Equatable {
+    var enabled_iphone: Bool
+    var enabled_clients: Bool
+    var mode: String
+    var split_pos: Int
+    var split_delay_ms: UInt64
+    var http_host_split: Bool
+    var fake_ttl_enabled: Bool
+    var fake_ttl_value: UInt8
+}
+
+struct TtlConfig: Codable, Equatable {
+    var custom_iphone_ttl_enabled: Bool
+    var iphone_ttl: UInt8
+    var custom_clients_ttl_enabled: Bool
+    var clients_ttl: UInt8
+    var split_ttl_enabled: Bool
+    var split_ttl_first_packet: UInt8
+}
+
+struct Ipv6Config: Codable, Equatable {
+    var iphone_ipv6_enabled: Bool
+    var clients_ipv6_enabled: Bool
+    var nat64_safety_guard: Bool
+    var force_block_ipv6_override: Bool
+    var fast_reject: Bool
+    var strip_aaaa_globally: Bool
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        iphone_ipv6_enabled = try c.decodeIfPresent(Bool.self, forKey: .iphone_ipv6_enabled) ?? true
+        clients_ipv6_enabled = try c.decodeIfPresent(Bool.self, forKey: .clients_ipv6_enabled) ?? true
+        nat64_safety_guard = try c.decodeIfPresent(Bool.self, forKey: .nat64_safety_guard) ?? true
+        force_block_ipv6_override = try c.decodeIfPresent(Bool.self, forKey: .force_block_ipv6_override) ?? false
+        fast_reject = try c.decodeIfPresent(Bool.self, forKey: .fast_reject) ?? true
+        strip_aaaa_globally = try c.decodeIfPresent(Bool.self, forKey: .strip_aaaa_globally) ?? false
+    }
+}
+
+struct PerformanceConfig: Codable, Equatable {
+    var anti_lockscreen_throttle: Bool
+    var priority_qos: Bool
+    var tcp_nodelay: Bool
+    var ack_priority: Bool
+    var keepalive_idle_secs: Int32
+    var keepalive_interval_secs: Int32
+    var keepalive_count: Int32
+    var rcvbuf_fast_bytes: Int32
+    var sndbuf_fast_bytes: Int32
+}
+
+struct DnsConfig: Codable, Equatable {
+    var enabled: Bool
+    var listen_port: UInt16
+    var upstream_mode: String
+    var upstream_primary: String
+    var upstream_secondary: String
+    var dot_primary: String
+    var dot_sni: String
+    var dot_secondary: String
+    var dot_secondary_sni: String
+    var doh_url: String
+    var doh_sni: String
+    var fallback_to_udp: Bool
+    var serve_stale: Bool
+    var block_hardcoded_doh: Bool
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        listen_port = try c.decodeIfPresent(UInt16.self, forKey: .listen_port) ?? 10553
+        upstream_mode = try c.decodeIfPresent(String.self, forKey: .upstream_mode) ?? "dot"
+        upstream_primary = try c.decodeIfPresent(String.self, forKey: .upstream_primary) ?? "1.1.1.1:53"
+        upstream_secondary = try c.decodeIfPresent(String.self, forKey: .upstream_secondary) ?? "8.8.8.8:53"
+        dot_primary = try c.decodeIfPresent(String.self, forKey: .dot_primary) ?? "1.1.1.1:853"
+        dot_sni = try c.decodeIfPresent(String.self, forKey: .dot_sni) ?? "cloudflare-dns.com"
+        dot_secondary = try c.decodeIfPresent(String.self, forKey: .dot_secondary) ?? "8.8.8.8:853"
+        dot_secondary_sni = try c.decodeIfPresent(String.self, forKey: .dot_secondary_sni) ?? "dns.google"
+        doh_url = try c.decodeIfPresent(String.self, forKey: .doh_url) ?? "https://1.1.1.1/dns-query"
+        doh_sni = try c.decodeIfPresent(String.self, forKey: .doh_sni) ?? "cloudflare-dns.com"
+        fallback_to_udp = try c.decodeIfPresent(Bool.self, forKey: .fallback_to_udp) ?? true
+        serve_stale = try c.decodeIfPresent(Bool.self, forKey: .serve_stale) ?? true
+        block_hardcoded_doh = try c.decodeIfPresent(Bool.self, forKey: .block_hardcoded_doh) ?? false
+    }
+}
+
+struct UiConfig: Codable, Equatable {
+    var api_bind_addr: String
+    var api_port: UInt16
+    var allow_lan_dashboard: Bool
+    var lan_password: String
+}
+
+struct CellularCurseConfig: Codable, Equatable {
+    var safe_standby: Bool
+    var deadman_switch_secs: UInt64
+    var proxy: ProxyConfig
+    var antidpi: AntiDpiConfig
+    var obfuscation: ObfuscationConfig
+    var ttl: TtlConfig
+    var ipv6: Ipv6Config
+    var performance: PerformanceConfig
+    var dns: DnsConfig
+    var ui: UiConfig
+    var rules: [String: HostRule]
+    var device_policies: [String: DevicePolicy]
+    var bypass_domains: [String]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        safe_standby = try c.decodeIfPresent(Bool.self, forKey: .safe_standby) ?? false
+        deadman_switch_secs = try c.decodeIfPresent(UInt64.self, forKey: .deadman_switch_secs) ?? 0
+        proxy = try c.decode(ProxyConfig.self, forKey: .proxy)
+        antidpi = try c.decode(AntiDpiConfig.self, forKey: .antidpi)
+        obfuscation = try c.decodeIfPresent(ObfuscationConfig.self, forKey: .obfuscation) ?? ObfuscationConfig()
+        ttl = try c.decode(TtlConfig.self, forKey: .ttl)
+        ipv6 = try c.decode(Ipv6Config.self, forKey: .ipv6)
+        performance = try c.decode(PerformanceConfig.self, forKey: .performance)
+        dns = try c.decode(DnsConfig.self, forKey: .dns)
+        ui = try c.decode(UiConfig.self, forKey: .ui)
+        rules = try c.decodeIfPresent([String: HostRule].self, forKey: .rules) ?? [:]
+        device_policies = try c.decodeIfPresent([String: DevicePolicy].self, forKey: .device_policies) ?? [:]
+        bypass_domains = try c.decodeIfPresent([String].self, forKey: .bypass_domains) ?? []
+    }
+}
+
+struct ApiActionResponse: Codable {
+    var ok: Bool?
+    var error: String?
+    var message: String?
+    var last_pf_message: String?
+    var config: CellularCurseConfig?
+}

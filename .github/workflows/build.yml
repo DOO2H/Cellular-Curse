@@ -1,0 +1,50 @@
+name: Build Cellular Curse v2.0.0 iOS RootHide & Rootless (.deb)
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-core:
+    name: Unit Tests (Rust Core + rustls & Fallback)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests (default with rustls encrypted-dns)
+        run: cargo test --workspace
+      - name: Run unit tests (fallback --no-default-features)
+        run: cargo test --workspace --no-default-features
+
+  build-ios:
+    name: Build iOS Rootless (arm64) & RootHide (arm64e) .deb
+    needs: test-core
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install dpkg & ldid
+        run: |
+          brew install dpkg ldid
+
+      - name: Build Rootless & RootHide .deb + Sileo Repo
+        run: |
+          chmod +x scripts/build_ios_rootless.sh scripts/build_ios_roothide.sh scripts/generate_sileo_repo.sh
+          ./scripts/build_ios_rootless.sh
+          ./scripts/build_ios_roothide.sh
+          ./scripts/generate_sileo_repo.sh
+
+      - name: Upload iOS .deb Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cellular-curse-ios-roothide-and-rootless-deb
+          path: |
+            dist/*.deb
+            dist/cellular-curse-probe
+            sileo-repo/**

@@ -1,0 +1,24 @@
+#!/bin/sh
+set -e
+
+mkdir -p /var/jb/etc/cellular-curse /var/jb/var/log/cellular-curse
+chmod 755 /var/jb/etc/cellular-curse /var/jb/var/log/cellular-curse 2>/dev/null || true
+chmod 755 /var/jb/usr/libexec/cellular-curse-daemon /var/jb/usr/bin/cellular-curse-ctl /var/jb/usr/bin/cellular-curse-probe 2>/dev/null || true
+chmod 644 /var/jb/etc/cellular-curse/config.toml 2>/dev/null || true
+
+if [ -x /var/jb/usr/bin/uicache ]; then
+    /var/jb/usr/bin/uicache -p /var/jb/Applications/CellularCurse.app >/dev/null 2>&1 || true
+fi
+
+PLIST="/var/jb/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
+if [ -x /var/jb/bin/launchctl ] && [ -f "$PLIST" ]; then
+    (
+        /var/jb/bin/launchctl bootout system/com.netpulse.daemon >/dev/null 2>&1 || true
+        /var/jb/bin/launchctl bootout system/com.cellularcurse.daemon >/dev/null 2>&1 || true
+        /var/jb/bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+        sleep 1
+        /var/jb/bin/launchctl bootstrap system "$PLIST" >/dev/null 2>&1 ||             /var/jb/bin/launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+    ) >/dev/null 2>&1 &
+fi
+
+exit 0

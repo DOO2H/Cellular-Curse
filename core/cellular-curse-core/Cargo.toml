@@ -1,0 +1,20 @@
+[package]
+name = "cellular-curse-core"
+version.workspace = true
+edition.workspace = true
+description = "Core networking, real IPv6 lockdown, Anti-DPI, shaper, jitter, GeoIP, Smart DNS (UDP + rustls DoT/DoH), PF manager, and Darwin XNU bridge for Cellular Curse"
+
+[features]
+default = ["encrypted-dns"]
+encrypted-dns = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
+
+[build-dependencies]
+cc = "1"
