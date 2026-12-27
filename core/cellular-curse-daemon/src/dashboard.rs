@@ -87,7 +87,7 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
 <div class="wrap">
   <div class="topbar">
     <div class="brand">
-      <h1>⚡ Cellular Curse <span class="pill info" id="verBadge">v2.2.0</span></h1>
+      <h1>⚡ Cellular Curse <span class="pill info" id="verBadge">v2.3.0</span></h1>
       <div class="sub" id="sysInfo">جارٍ الاتصال بمحرك Cellular Curse المحلي...</div>
     </div>
     <div class="top-actions">
@@ -636,7 +636,7 @@ async function refresh(syncForm=false){
     const d=await api('/api/status');
     lastSnap=d;
     if(!currentCfg||syncForm){currentCfg=d.config;hydrateForm(currentCfg);}
-    document.getElementById('verBadge').textContent='v'+(d.version||'2.2.0');
+    document.getElementById('verBadge').textContent='v'+(d.version||'2.3.0');
     const us=d.utun_status||{};
     const ub=document.getElementById('utunBadge');
     if(ub){ub.className='pill '+(us.active?'ok':(us.last_error?'danger':'warn'));ub.textContent=us.active?(us.ifname||'نشط'):(us.last_error?'خطأ':'متوقف');}

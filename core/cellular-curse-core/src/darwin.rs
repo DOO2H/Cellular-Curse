@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterfaceAddr {
@@ -61,7 +61,6 @@ pub struct CapabilityReport {
 mod ffi {
     use super::*;
     use std::ffi::{CStr, CString};
-    use std::net::Ipv4Addr;
     use std::os::raw::c_char;
 
     #[repr(C)]
@@ -945,4 +944,83 @@ pub fn interface_global_ipv6_addrs(ifname: &str) -> Vec<String> {
         })
         .map(|i| i.address)
         .collect()
+}
+
+/// Extracts a 96-bit (12-byte) NAT64 prefix from a synthesized IPv6 address (e.g. `ipv4only.arpa` answer).
+pub fn extract_nat64_prefix(sample: &str) -> Option<[u8; 12]> {
+    let ip6: Ipv6Addr = sample.trim().parse().ok()?;
+    let oct = ip6.octets();
+    // RFC 7050 ipv4only.arpa resolves to 192.0.0.170 (c0.00.00.aa) or 192.0.0.171 (c0.00.00.ab)
+    let is_ipv4only_tail = oct[12] == 192 && oct[13] == 0 && oct[14] == 0 && (oct[15] == 170 || oct[15] == 171);
+    // RFC 6052 Well-Known Prefix 64:ff9b::/96
+    let is_wkp = oct[0] == 0x00 && oct[1] == 0x64 && oct[2] == 0xff && oct[3] == 0x9b;
+    if is_ipv4only_tail || is_wkp {
+        let mut prefix = [0u8; 12];
+        prefix.copy_from_slice(&oct[..12]);
+        return Some(prefix);
+    }
+    None
+}
+
+/// Synthesizes an RFC 6052 /96 NAT64 IPv6 address from a 12-byte prefix and an IPv4 address.
+pub fn synthesize_nat64_v6(v4: Ipv4Addr, prefix: [u8; 12]) -> Ipv6Addr {
+    let mut oct = [0u8; 16];
+    oct[..12].copy_from_slice(&prefix);
+    oct[12..16].copy_from_slice(&v4.octets());
+    Ipv6Addr::from(oct)
+}
+
+/// Fast cached lookup of the active NAT64 /96 prefix (returns `None` when not on an IPv6-only/NAT64 network).
+pub fn cached_nat64_prefix() -> Option<[u8; 12]> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const WKP_NAT64: [u8; 12] = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    fn compute_prefix() -> Option<[u8; 12]> {
+        let (_checked, v4, v6, sample) = detect_nat64();
+        if v6 && !v4 {
+            if let Some(p) = extract_nat64_prefix(&sample) {
+                return Some(p);
+            }
+            return Some(WKP_NAT64);
+        }
+        let ifaces = list_interfaces();
+        let uplink = select_best_uplink(&ifaces);
+        if interface_is_ipv6_only(&ifaces, &uplink) {
+            if let Some(p) = extract_nat64_prefix(&sample) {
+                return Some(p);
+            }
+            return Some(WKP_NAT64);
+        }
+        None
+    }
+
+    static CACHE: OnceLock<Mutex<(Instant, Option<[u8; 12]>)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new((Instant::now(), compute_prefix())));
+    if let Ok(mut guard) = lock.lock() {
+        if guard.0.elapsed() >= Duration::from_secs(15) {
+            guard.1 = compute_prefix();
+            guard.0 = Instant::now();
+        }
+        return guard.1;
+    }
+    compute_prefix()
+}
+
+#[cfg(test)]
+mod nat64_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_nat64_prefix_and_synthesizes_v6() {
+        let wkp = extract_nat64_prefix("64:ff9b::192.0.0.170").expect("wkp prefix");
+        assert_eq!(wkp[0..4], [0x00, 0x64, 0xff, 0x9b]);
+        let synth = synthesize_nat64_v6(Ipv4Addr::new(1, 1, 1, 1), wkp);
+        assert_eq!(synth.to_string(), "64:ff9b::101:101");
+
+        let custom = extract_nat64_prefix("2001:db8:64:ff9b::c000:aa").expect("custom prefix");
+        let synth2 = synthesize_nat64_v6(Ipv4Addr::new(8, 8, 8, 8), custom);
+        assert_eq!(synth2.to_string(), "2001:db8:64:ff9b::808:808");
+    }
 }

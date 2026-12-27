@@ -1,7 +1,7 @@
 use crate::config::{DnsConfig, DnsUpstreamMode, CellularCurseConfig};
 use crate::darwin;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -344,22 +344,87 @@ fn build_rustls_client_config(alpn: Vec<Vec<u8>>) -> Option<Arc<rustls::ClientCo
     make(alpn)
 }
 
+/// Maps well-known public IPv4 DNS resolvers to their native IPv6 equivalents for IPv6-only/NAT64 networks.
+pub fn known_v6_dns_for_v4(v4: Ipv4Addr) -> Option<Ipv6Addr> {
+    match v4.octets() {
+        [1, 1, 1, 1] => "2606:4700:4700::1111".parse().ok(),
+        [1, 0, 0, 1] => "2606:4700:4700::1001".parse().ok(),
+        [8, 8, 8, 8] => "2001:4860:4860::8888".parse().ok(),
+        [8, 8, 4, 4] => "2001:4860:4860::8844".parse().ok(),
+        [9, 9, 9, 9] => "2620:fe::fe".parse().ok(),
+        [149, 112, 112, 112] => "2620:fe::9".parse().ok(),
+        [94, 140, 14, 14] => "2a10:50c0::ad1:ff".parse().ok(),
+        [94, 140, 15, 15] => "2a10:50c0::ad2:ff".parse().ok(),
+        _ => None,
+    }
+}
+
+/// Expands a literal IP:port DNS target with native IPv6 and synthesized NAT64 IPv6 candidates when on NAT64.
+pub fn expand_dns_targets(addr_str: &str, nat64_prefix: Option<[u8; 12]>) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    let trimmed = addr_str.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        match sa.ip() {
+            IpAddr::V4(v4) => {
+                if let Some(prefix) = nat64_prefix {
+                    if let Some(v6_native) = known_v6_dns_for_v4(v4) {
+                        out.push(SocketAddr::new(IpAddr::V6(v6_native), sa.port()));
+                    }
+                    let synth = darwin::synthesize_nat64_v6(v4, prefix);
+                    let synth_sa = SocketAddr::new(IpAddr::V6(synth), sa.port());
+                    if !out.contains(&synth_sa) {
+                        out.push(synth_sa);
+                    }
+                    out.push(sa);
+                } else {
+                    out.push(sa);
+                    if let Some(v6_native) = known_v6_dns_for_v4(v4) {
+                        out.push(SocketAddr::new(IpAddr::V6(v6_native), sa.port()));
+                    }
+                }
+            }
+            IpAddr::V6(_) => {
+                out.push(sa);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(feature = "encrypted-dns")]
 async fn connect_dns_tcp_bound(addr_str: &str, uplink: &str) -> Option<TcpStream> {
-    let mut addrs = tokio::net::lookup_host(addr_str).await.ok()?;
-    let target = addrs.next()?;
-    let sock = if target.is_ipv6() {
-        TcpSocket::new_v6().ok()?
-    } else {
-        TcpSocket::new_v4().ok()?
-    };
-    #[cfg(unix)]
-    if !uplink.is_empty() && uplink != "lo0" {
-        let _ = darwin::bind_socket_if(sock.as_raw_fd(), target.is_ipv6(), uplink);
+    let nat64_prefix = darwin::cached_nat64_prefix();
+    let mut candidates = expand_dns_targets(addr_str, nat64_prefix);
+    if candidates.is_empty() {
+        if let Ok(addrs) = tokio::net::lookup_host(addr_str).await {
+            for a in addrs {
+                if !candidates.contains(&a) {
+                    candidates.push(a);
+                }
+            }
+        }
     }
-    let tcp = sock.connect(target).await.ok()?;
-    let _ = tcp.set_nodelay(true);
-    Some(tcp)
+    for target in candidates {
+        let sock = match if target.is_ipv6() {
+            TcpSocket::new_v6()
+        } else {
+            TcpSocket::new_v4()
+        } {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        #[cfg(unix)]
+        if !uplink.is_empty() && uplink != "lo0" {
+            let _ = darwin::bind_socket_if(sock.as_raw_fd(), target.is_ipv6(), uplink);
+        }
+        if let Ok(Ok(tcp)) =
+            tokio::time::timeout(Duration::from_millis(1600), sock.connect(target)).await
+        {
+            let _ = tcp.set_nodelay(true);
+            return Some(tcp);
+        }
+    }
+    None
 }
 
 /// RFC 7858 DNS-over-TLS (DoT) using rustls + tokio-rustls + webpki-roots.
@@ -385,11 +450,7 @@ async fn forward_dot(query: &[u8], server_addr: &str, sni: &str) -> Option<Vec<u
         let uplink_if = darwin::cached_uplink_iface();
         let tcp = match connect_dns_tcp_bound(server_addr.trim(), &uplink_if).await {
             Some(s) => s,
-            None => {
-                let s = TcpStream::connect(server_addr.trim()).await.ok()?;
-                let _ = s.set_nodelay(true);
-                s
-            }
+            None => connect_dns_tcp_bound(server_addr.trim(), "").await?,
         };
         let mut tls = connector.connect(server_name, tcp).await.ok()?;
         let len_prefix = (query.len() as u16).to_be_bytes();
@@ -437,11 +498,7 @@ async fn forward_doh(query: &[u8], doh_url: &str, doh_sni: &str) -> Option<Vec<u
         let uplink_if = darwin::cached_uplink_iface();
         let tcp = match connect_dns_tcp_bound(&dial_addr, &uplink_if).await {
             Some(s) => s,
-            None => {
-                let s = TcpStream::connect(&dial_addr).await.ok()?;
-                let _ = s.set_nodelay(true);
-                s
-            }
+            None => connect_dns_tcp_bound(&dial_addr, "").await?,
         };
         let mut tls = connector.connect(server_name, tcp).await.ok()?;
         let req_head = format!(
@@ -699,21 +756,35 @@ pub async fn run_smart_dns_server(
 }
 
 async fn forward_udp_once(query: &[u8], upstream: &str, uplink_if: Option<&str>) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    #[cfg(unix)]
-    if let Some(ifname) = uplink_if {
-        if !ifname.is_empty() && ifname != "lo0" {
-            let _ = darwin::bind_socket_if(sock.as_raw_fd(), false, ifname);
+    let nat64_prefix = darwin::cached_nat64_prefix();
+    let mut targets = expand_dns_targets(upstream, nat64_prefix);
+    if targets.is_empty() {
+        if let Ok(addrs) = tokio::net::lookup_host(upstream).await {
+            targets.extend(addrs);
         }
     }
-    #[cfg(not(unix))]
-    let _ = uplink_if;
-    sock.send_to(query, upstream).await.ok()?;
-    let mut resp = vec![0u8; 4096];
-    let recv = tokio::time::timeout(Duration::from_millis(2000), sock.recv_from(&mut resp)).await;
-    if let Ok(Ok((n, _))) = recv {
-        resp.truncate(n);
-        return Some(resp);
+    for target in targets {
+        let bind_local = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let Ok(sock) = UdpSocket::bind(bind_local).await else {
+            continue;
+        };
+        #[cfg(unix)]
+        if let Some(ifname) = uplink_if {
+            if !ifname.is_empty() && ifname != "lo0" {
+                let _ = darwin::bind_socket_if(sock.as_raw_fd(), target.is_ipv6(), ifname);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = uplink_if;
+        if sock.send_to(query, target).await.is_err() {
+            continue;
+        }
+        let mut resp = vec![0u8; 4096];
+        let recv = tokio::time::timeout(Duration::from_millis(1600), sock.recv_from(&mut resp)).await;
+        if let Ok(Ok((n, _))) = recv {
+            resp.truncate(n);
+            return Some(resp);
+        }
     }
     None
 }
@@ -922,5 +993,16 @@ mod tests {
     fn builds_rustls_client_config_successfully() {
         let cfg = build_rustls_client_config(vec![b"dot".to_vec()]);
         assert!(cfg.is_some());
+    }
+
+    #[test]
+    fn expands_dns_targets_with_nat64_and_native_v6() {
+        let wkp = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0];
+        let targets = expand_dns_targets("1.1.1.1:853", Some(wkp));
+        assert!(targets.len() >= 3);
+        assert!(targets[0].is_ipv6());
+        assert_eq!(targets[0].ip().to_string(), "2606:4700:4700::1111");
+        assert_eq!(targets[1].ip().to_string(), "64:ff9b::101:101");
+        assert_eq!(targets[2].ip().to_string(), "1.1.1.1");
     }
 }

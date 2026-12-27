@@ -260,7 +260,7 @@ struct DaemonSnapshot: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.2.0"
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.3.0"
         uptime_secs = try c.decodeIfPresent(UInt64.self, forKey: .uptime_secs) ?? 0
         bypass_until_unix = try c.decodeIfPresent(UInt64.self, forKey: .bypass_until_unix) ?? 0
         total_bytes_up = try c.decodeIfPresent(UInt64.self, forKey: .total_bytes_up) ?? 0

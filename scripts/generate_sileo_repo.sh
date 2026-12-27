@@ -44,7 +44,7 @@ Version: 2.0
 Codename: ios
 Architectures: iphoneos-arm64 iphoneos-arm64e
 Components: main
-Description: Official Rootless & RootHide (Dopamine) APT/Sileo repository for Cellular Curse v2.2.0.
+Description: Official Rootless & RootHide (Dopamine) APT/Sileo repository for Cellular Curse v2.3.0.
 EOF
 
     {

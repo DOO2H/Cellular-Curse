@@ -38,6 +38,16 @@ struct AppContext {
     utun_handle: tokio::sync::Mutex<Option<UtunHandle>>,
 }
 
+fn is_already_logged_conn_err(e: &str) -> bool {
+    e.starts_with("blocked by")
+        || e.starts_with("blocked metered")
+        || e.starts_with("blocked hardcoded")
+        || e.starts_with("upstream connect")
+        || e.starts_with("dns lookup")
+        || e.starts_with("IPv6 blocked")
+        || e.starts_with("no addresses resolved")
+}
+
 fn fmt_rate_ar(bps: Option<u64>) -> String {
     match bps {
         None => "بلا حد".to_string(),
@@ -483,13 +493,15 @@ async fn main() {
                             tokio::spawn(async move {
                                 c.state.write().await.inc_gateway_conns("transparent");
                                 if let Err(e) = handle_transparent_client(c.clone(), stream, peer).await {
-                                    c.state.write().await.push_log(
-                                        "warn",
-                                        "connection",
-                                        &format!("transparent:{port}"),
-                                        format!("تعذر تمرير اتصال شفاف من {}", peer.ip()),
-                                        e,
-                                    );
+                                    if !is_already_logged_conn_err(&e) {
+                                        c.state.write().await.push_log(
+                                            "warn",
+                                            "connection",
+                                            &format!("transparent:{port}"),
+                                            format!("تعذر تمرير اتصال شفاف من {}", peer.ip()),
+                                            e,
+                                        );
+                                    }
                                 }
                             });
                         }
@@ -551,12 +563,7 @@ async fn main() {
                             tokio::spawn(async move {
                                 c.state.write().await.inc_gateway_conns("http");
                                 if let Err(e) = handle_http_proxy_client(c.clone(), stream, peer).await {
-                                    let already_logged = e.starts_with("blocked by")
-                                        || e.starts_with("upstream connect")
-                                        || e.starts_with("dns lookup")
-                                        || e.starts_with("IPv6 blocked")
-                                        || e.starts_with("no addresses resolved");
-                                    if !already_logged {
+                                    if !is_already_logged_conn_err(&e) {
                                         c.state.write().await.push_log(
                                             "warn",
                                             "connection",
@@ -626,13 +633,15 @@ async fn main() {
                             tokio::spawn(async move {
                                 c.state.write().await.inc_gateway_conns("socks5");
                                 if let Err(e) = handle_socks5_client(c.clone(), stream, peer).await {
-                                    c.state.write().await.push_log(
-                                        "warn",
-                                        "connection",
-                                        &format!("socks5:{port}"),
-                                        format!("فشل/رفض اتصال SOCKS5 من {}", peer.ip()),
-                                        e,
-                                    );
+                                    if !is_already_logged_conn_err(&e) {
+                                        c.state.write().await.push_log(
+                                            "warn",
+                                            "connection",
+                                            &format!("socks5:{port}"),
+                                            format!("فشل/رفض اتصال SOCKS5 من {}", peer.ip()),
+                                            e,
+                                        );
+                                    }
                                 }
                             });
                         }
@@ -1214,12 +1223,13 @@ async fn connect_upstream_configured(
             || !(block_v6_outbound
                 || cfg.ipv6.strip_aaaa_globally
                 || rule.map(|r| r.strip_aaaa).unwrap_or(false));
-        // On NAT64 networks, prefer OS lookup_host first so Darwin synthesizes NAT64 IPv6 records automatically
-        let prefer_direct = !nat64_detected
-            && (!is_client_flow
-                || target_port == 853
-                || cfg.proxy.system_proxy_enabled
-                || !include_v6_dns);
+        // Always resolve via our encrypted Smart DNS (DoT/DoH over IPv6/NAT64 or IPv4) first
+        // so carrier DNS poisoning/blocking is bypassed even on IPv6-only/NAT64 cellular networks.
+        let prefer_direct = cfg.dns.enabled
+            || !is_client_flow
+            || target_port == 853
+            || cfg.proxy.system_proxy_enabled
+            || !include_v6_dns;
         let mut resolved = Vec::new();
         if prefer_direct {
             let direct_ips = dns::resolve_host_direct(clean_host, &cfg.dns, include_v6_dns).await;
@@ -1282,6 +1292,42 @@ async fn connect_upstream_configured(
     });
     if addrs.is_empty() {
         return Err(format!("blocked by DNS sinkhole or loopback guard for {clean_host}"));
+    }
+
+    // On IPv6-only/NAT64 networks, synthesize NAT64 IPv6 addresses (and native IPv6 for known DNS literals)
+    // directly from IPv4 A records / IPv4 literals so outbound sockets connect cleanly without os error 51.
+    if nat64_detected && !cfg.ipv6.force_block_ipv6_override {
+        if let Some(prefix) = darwin::cached_nat64_prefix() {
+            let mut v6_first = Vec::with_capacity(addrs.len() * 2);
+            let mut v4_rest = Vec::new();
+            for sa in addrs {
+                match sa.ip() {
+                    IpAddr::V6(_) => {
+                        if !v6_first.contains(&sa) {
+                            v6_first.push(sa);
+                        }
+                    }
+                    IpAddr::V4(v4) => {
+                        if let Some(native_v6) = dns::known_v6_dns_for_v4(v4) {
+                            let native_sa = SocketAddr::new(IpAddr::V6(native_v6), sa.port());
+                            if !v6_first.contains(&native_sa) {
+                                v6_first.push(native_sa);
+                            }
+                        }
+                        let synth = darwin::synthesize_nat64_v6(v4, prefix);
+                        let synth_sa = SocketAddr::new(IpAddr::V6(synth), sa.port());
+                        if !v6_first.contains(&synth_sa) {
+                            v6_first.push(synth_sa);
+                        }
+                        if !v4_rest.contains(&sa) {
+                            v4_rest.push(sa);
+                        }
+                    }
+                }
+            }
+            v6_first.extend(v4_rest);
+            addrs = v6_first;
+        }
     }
 
     if !bypass {
@@ -1483,7 +1529,11 @@ async fn relay_bidirectional(
         .and_then(|r| r.pinned_ip.clone())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
-            if !target_addr.is_empty() {
+            // Prefer extracted domain (SNI / HTTP Host) over client's raw IP so transparent PF & utun
+            // flows resolve via clean encrypted DoT/DoH instead of carrier-poisoned or IPv4-only IPs.
+            if !target_host.is_empty() && target_host.parse::<IpAddr>().is_err() {
+                target_host.clone()
+            } else if !target_addr.is_empty() {
                 target_addr.clone()
             } else {
                 target_host.clone()
@@ -1513,18 +1563,15 @@ async fn relay_bidirectional(
     {
         Ok(s) => s,
         Err(e) => {
-            let is_sinkhole = e.starts_with("blocked by DNS sinkhole");
-            ctx.state.write().await.push_log(
-                if is_sinkhole { "info" } else { "error" },
-                if is_sinkhole { "dns" } else { "connection" },
-                gateway_label,
-                if is_sinkhole {
-                    format!("حظر نطاق عبر DNS Sinkhole: {connect_host}")
-                } else {
-                    format!("فشل الاتصال بالوجهة {connect_host}:{target_port}")
-                },
-                format!("العميل {client_ip} | السبب: {e}"),
-            );
+            if !e.starts_with("blocked by DNS sinkhole") {
+                ctx.state.write().await.push_log(
+                    "error",
+                    "connection",
+                    gateway_label,
+                    format!("فشل الاتصال بالوجهة {connect_host}:{target_port}"),
+                    format!("العميل {client_ip} | السبب: {e}"),
+                );
+            }
             return Err(e);
         }
     };
@@ -2065,7 +2112,7 @@ async fn handle_http_proxy_client(
             (target.to_string(), 443)
         };
         let _ = client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CellularCurse/2.2.0\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CellularCurse/2.3.0\r\n\r\n")
             .await;
         relay_bidirectional(
             ctx,
@@ -2165,14 +2212,37 @@ async fn handle_socks5_client(
         .await
         .map_err(|e| e.to_string())?;
 
+    // When a SOCKS5 client (such as the Pure Rust utun L3 bridge) connects by raw IPv4 on web/TLS ports,
+    // peek the first TLS ClientHello / HTTP request to recover the real hostname (SNI/Host) for
+    // clean DoT/DoH resolution, domain rules, and Anti-DPI unblocking.
+    let mut final_host = host;
+    let mut initial_payload = Vec::new();
+    if final_host.is_empty() && matches!(port, 80 | 443 | 8080 | 8443) {
+        let mut peek_buf = vec![0u8; 16389];
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(750), client.read(&mut peek_buf)).await
+        {
+            if n > 0 {
+                peek_buf.truncate(n);
+                complete_tls_client_hello(&mut client, &mut peek_buf, 16389).await;
+                if let Some(sni) = parse_tls_client_hello_sni(&peek_buf).map(|s| s.hostname) {
+                    final_host = sni;
+                } else if let Some(http_h) = parse_http_host(&peek_buf) {
+                    final_host = http_h;
+                }
+                initial_payload = peek_buf;
+            }
+        }
+    }
+
     relay_bidirectional(
         ctx,
         client,
         peer,
-        host,
+        final_host,
         ip_str,
         port,
-        Vec::new(),
+        initial_payload,
         "socks5",
         &gw_label,
     )

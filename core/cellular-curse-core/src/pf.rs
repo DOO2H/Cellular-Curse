@@ -72,16 +72,18 @@ pub fn generate_anchor_rules_with_gateway(
     };
 
     // 1. Translation rules (rdr) MUST precede filter rules in PF
+    // Redirect to the hotspot gateway IPv4 (e.g. 172.20.10.1) instead of 127.0.0.1 so XNU PF
+    // delivers bridge100 frames reliably to the daemon's 0.0.0.0 listeners without martian drops.
     if cfg.proxy.strict_proxy_enabled {
         lines.push(format!(
-            "rdr pass on {hotspot_if} inet proto tcp from any to ! {hotspot_gw} port {{ 80, 443 }} -> 127.0.0.1 port {}",
+            "rdr pass on {hotspot_if} inet proto tcp from any to ! {hotspot_gw} port {{ 80, 443, 8080, 8443 }} -> {hotspot_gw} port {}",
             cfg.proxy.transparent_port
         ));
     }
 
     if cfg.dns.enabled && (cfg.proxy.strict_proxy_enabled || cfg.effective_block_clients_ipv6()) {
         lines.push(format!(
-            "rdr pass on {hotspot_if} inet proto udp from any to any port 53 -> 127.0.0.1 port {}",
+            "rdr pass on {hotspot_if} inet proto udp from any to any port 53 -> {hotspot_gw} port {}",
             cfg.dns.listen_port
         ));
     }
@@ -115,7 +117,8 @@ pub fn generate_anchor_rules_with_gateway(
     }
 
     // 4. QUIC (UDP/443) blocking so traffic falls back cleanly to inspected TCP/TLS
-    if cfg.proxy.block_quic_udp443 {
+    // Also enforce on hotspot_if whenever strict transparent proxy is active so clients cannot bypass Anti-DPI via QUIC.
+    if cfg.proxy.block_quic_udp443 || cfg.proxy.strict_proxy_enabled {
         let action = if cfg.ipv6.fast_reject {
             "block return-icmp"
         } else {
@@ -124,9 +127,11 @@ pub fn generate_anchor_rules_with_gateway(
         lines.push(format!(
             "{action} in quick on {hotspot_if} proto udp to any port 443"
         ));
-        lines.push(format!(
-            "block drop out quick proto udp from any to any port 443"
-        ));
+        if cfg.proxy.block_quic_udp443 {
+            lines.push(
+                "block drop out quick proto udp from any to any port 443".to_string(),
+            );
+        }
     }
 
     // 5. Real IPv6 blocking for connected hotspot/LAN clients (TCP + UDP + ICMPv6 RA/RS)
@@ -379,5 +384,16 @@ mod tests {
         cfg.ipv6.force_block_ipv6_override = true;
         let rules2 = generate_anchor_rules_with_gateway(&cfg, true, "172.20.10.1", "172.20.10.0/24");
         assert!(rules2.contains("out quick inet6 proto tcp from any to ! ::1"));
+    }
+
+    #[test]
+    fn strict_proxy_redirects_hotspot_to_gateway_ip_and_blocks_client_quic() {
+        let mut cfg = CellularCurseConfig::default();
+        cfg.proxy.strict_proxy_enabled = true;
+        cfg.dns.enabled = true;
+        let rules = generate_anchor_rules_with_gateway(&cfg, false, "172.20.10.1", "172.20.10.0/24");
+        assert!(rules.contains("port { 80, 443, 8080, 8443 } -> 172.20.10.1 port 10800"));
+        assert!(rules.contains("port 53 -> 172.20.10.1 port 10553"));
+        assert!(rules.contains("on bridge100 proto udp to any port 443"));
     }
 }

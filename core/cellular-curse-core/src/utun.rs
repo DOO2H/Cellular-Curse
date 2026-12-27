@@ -20,7 +20,7 @@ const IP_PROTO_UDP: u8 = 17;
 const UDP_SESSION_IDLE_SECS: u64 = 45;
 const TCP_SESSION_IDLE_SECS: u64 = 75;
 const MAX_UDP_SESSIONS: usize = 256;
-const MAX_TCP_SESSIONS: usize = 128;
+const MAX_TCP_SESSIONS: usize = 256;
 const TCP_MAX_SEG_PAYLOAD: usize = 1340;
 
 const TCP_FLAG_FIN: u8 = 0x01;
