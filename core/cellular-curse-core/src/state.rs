@@ -157,7 +157,6 @@ pub struct RuntimeState {
     pub next_log_seq: u64,
     pub error_log_count: u64,
     pub last_speedtest: Option<SpeedTriggerReport>,
-    #[serde(default)]
     pub ipv6_status: Ipv6EnforcementStatus,
 }
 
