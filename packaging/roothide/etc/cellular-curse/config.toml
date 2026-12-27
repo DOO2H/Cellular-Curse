@@ -4,22 +4,22 @@ bypass_domains = ["push.apple.com", "init.push.apple.com", "captive.apple.com"]
 
 [proxy]
 strict_proxy_enabled = false
-system_proxy_enabled = false
+system_proxy_enabled = true
 transparent_port = 10800
 http_proxy_port = 10808
 socks5_port = 10809
 hotspot_interface = "bridge100"
 uplink_interface = "auto"
 client_isolation = false
-block_quic_udp443 = false
+block_quic_udp443 = true
 block_metered_updates = false
 
 [antidpi]
 enabled_iphone = true
 enabled_clients = true
-mode = "tls_record_split"
+mode = "tls_multi_split"
 split_pos = 2
-split_delay_ms = 0
+split_delay_ms = 2
 http_host_split = true
 fake_ttl_enabled = false
 fake_ttl_value = 3
@@ -43,7 +43,7 @@ split_ttl_first_packet = 65
 
 [ipv6]
 iphone_ipv6_enabled = true
-clients_ipv6_enabled = true
+clients_ipv6_enabled = false
 nat64_safety_guard = true
 force_block_ipv6_override = false
 fast_reject = true
@@ -83,11 +83,11 @@ allow_lan_dashboard = false
 lan_password = ""
 
 [utun]
-enabled = false
+enabled = true
 tunnel_ip = "198.18.0.1"
 peer_ip = "198.18.0.2"
 mtu = 1420
-capture_default_route = false
+capture_default_route = true
 intercept_dns = true
 relay_udp = true
 drop_ipv6_in_tunnel = false

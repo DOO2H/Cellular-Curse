@@ -1,4 +1,4 @@
-name: Build Cellular Curse v2.3.0 iOS RootHide & Rootless (.deb)
+name: Build Cellular Curse v2.4.0 iOS RootHide & Rootless (.deb)
 
 on:
   push:

@@ -3,7 +3,7 @@ use crate::darwin;
 use crate::state::UtunStatus;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -380,6 +380,7 @@ struct UdpNatSession {
     client_port: u16,
     remote_ip: Ipv4Addr,
     remote_port: u16,
+    nat64_prefix: Option<[u8; 12]>,
     last_active: Instant,
 }
 
@@ -394,6 +395,7 @@ struct FlowKey {
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum TcpBridgeState {
     SocksGreeting,
+    SocksClientTag,
     SocksConnect,
     Established,
     Closing,
@@ -466,28 +468,35 @@ fn open_tcp_bridge_stream(
     socks5_port: u16,
     remote_ip: Ipv4Addr,
     remote_port: u16,
-    uplink_iface: &str,
+    _uplink_iface: &str,
 ) -> Option<(TcpStream, bool)> {
     if socks5_port > 0 {
         let proxy_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, socks5_port));
-        if let Ok(mut stream) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(250)) {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(300)) {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_nonblocking(true);
-            let _ = stream.write_all(&[0x05, 0x01, 0x00]);
+            // Offer local client-tag auth (0x80) to preserve real hotspot/iPhone src_ip, plus no-auth (0x00)
+            let _ = stream.write_all(&[0x05, 0x02, 0x80, 0x00]);
             return Some((stream, true));
         }
+        return None;
     }
     let target = SocketAddr::V4(SocketAddrV4::new(remote_ip, remote_port));
     if let Ok(stream) = TcpStream::connect_timeout(&target, Duration::from_millis(800)) {
         let _ = stream.set_nodelay(true);
-        #[cfg(unix)]
-        if !uplink_iface.is_empty() && uplink_iface != "auto" && uplink_iface != "lo0" {
-            let _ = darwin::bind_socket_if(stream.as_raw_fd(), false, uplink_iface);
-        }
         let _ = stream.set_nonblocking(true);
         return Some((stream, false));
     }
     None
+}
+
+fn send_socks5_connect(sess: &mut TcpProxySession) -> bool {
+    let oct = sess.remote_ip.octets();
+    let port_b = sess.remote_port.to_be_bytes();
+    let req = [
+        0x05, 0x01, 0x00, 0x01, oct[0], oct[1], oct[2], oct[3], port_b[0], port_b[1],
+    ];
+    sess.stream.write_all(&req).is_ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -545,6 +554,13 @@ fn run_utun_loop(
                     let proto = ip_pkt[9];
                     let src_ip = Ipv4Addr::new(ip_pkt[12], ip_pkt[13], ip_pkt[14], ip_pkt[15]);
                     let dst_ip = Ipv4Addr::new(ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19]);
+                    if dst_ip.is_loopback()
+                        || dst_ip.is_unspecified()
+                        || dst_ip.is_multicast()
+                        || dst_ip.is_broadcast()
+                    {
+                        continue;
+                    }
                     let l4 = &ip_pkt[ihl..total_ip_len];
 
                     if proto == IP_PROTO_ICMP {
@@ -718,6 +734,12 @@ fn run_utun_loop(
                         let payload = &l4[8..udp_len];
 
                         if dst_port == 443 && block_quic {
+                            // Fast-reject QUIC (UDP/443) with ICMP Port Unreachable so browsers/apps fall back to TCP/TLS immediately
+                            if let Some(unreach) =
+                                build_icmp_port_unreachable(src_ip, dst_ip, &ip_pkt[..total_ip_len])
+                            {
+                                let _ = write_utun_ipv4(fd, &unreach, metrics);
+                            }
                             continue;
                         }
 
@@ -743,7 +765,19 @@ fn run_utun_loop(
                                 if udp_sessions.len() >= MAX_UDP_SESSIONS {
                                     evict_oldest_udp_session(&mut udp_sessions);
                                 }
-                                if let Ok(sock) = create_bound_udp_socket(uplink_iface) {
+                                let nat64_prefix = darwin::cached_nat64_prefix();
+                                let sock_res = if nat64_prefix.is_some() {
+                                    create_bound_udp_socket(uplink_iface, true)
+                                        .map(|s| (s, nat64_prefix))
+                                        .or_else(|_| {
+                                            create_bound_udp_socket(uplink_iface, false)
+                                                .map(|s| (s, None))
+                                        })
+                                } else {
+                                    create_bound_udp_socket(uplink_iface, false)
+                                        .map(|s| (s, None))
+                                };
+                                if let Ok((sock, used_prefix)) = sock_res {
                                     udp_sessions.insert(
                                         key,
                                         UdpNatSession {
@@ -752,6 +786,7 @@ fn run_utun_loop(
                                             client_port: src_port,
                                             remote_ip: dst_ip,
                                             remote_port: dst_port,
+                                            nat64_prefix: used_prefix,
                                             last_active: Instant::now(),
                                         },
                                     );
@@ -760,7 +795,16 @@ fn run_utun_loop(
                             }
                             if let Some(sess) = udp_sessions.get_mut(&key) {
                                 sess.last_active = Instant::now();
-                                let target = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
+                                let target = if let Some(prefix) = sess.nat64_prefix {
+                                    SocketAddr::V6(SocketAddrV6::new(
+                                        darwin::synthesize_nat64_v6(dst_ip, prefix),
+                                        dst_port,
+                                        0,
+                                        0,
+                                    ))
+                                } else {
+                                    SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port))
+                                };
                                 let _ = sess.socket.send_to(payload, target);
                             }
                         }
@@ -781,7 +825,8 @@ fn run_utun_loop(
             match sess.state {
                 TcpBridgeState::SocksGreeting => {
                     let mut tmp = [0u8; 2];
-                    match sess.stream.read(&mut tmp) {
+                    let need = 2usize.saturating_sub(sess.hs_buf.len());
+                    match sess.stream.read(&mut tmp[..need.max(1)]) {
                         Ok(0) => {
                             dead_tcp_keys.push((key, true));
                             continue;
@@ -790,23 +835,35 @@ fn run_utun_loop(
                             did_work = true;
                             sess.hs_buf.extend_from_slice(&tmp[..n]);
                             if sess.hs_buf.len() >= 2 {
-                                if sess.hs_buf[0] != 0x05 || sess.hs_buf[1] != 0x00 {
+                                if sess.hs_buf[0] != 0x05 {
                                     dead_tcp_keys.push((key, true));
                                     continue;
                                 }
+                                let chosen = sess.hs_buf[1];
                                 sess.hs_buf.clear();
-                                let oct = sess.remote_ip.octets();
-                                let port_b = sess.remote_port.to_be_bytes();
-                                let req = [
-                                    0x05, 0x01, 0x00, 0x01, oct[0], oct[1], oct[2], oct[3],
-                                    port_b[0], port_b[1],
-                                ];
-                                if sess.stream.write_all(&req).is_err() {
+                                if chosen == 0x80 {
+                                    let c_oct = sess.client_ip.octets();
+                                    let c_port = sess.client_port.to_be_bytes();
+                                    let tag = [
+                                        c_oct[0], c_oct[1], c_oct[2], c_oct[3], c_port[0], c_port[1],
+                                    ];
+                                    if sess.stream.write_all(&tag).is_err() {
+                                        dead_tcp_keys.push((key, true));
+                                        continue;
+                                    }
+                                    sess.state = TcpBridgeState::SocksClientTag;
+                                    sess.last_active = Instant::now();
+                                } else if chosen == 0x00 {
+                                    if !send_socks5_connect(sess) {
+                                        dead_tcp_keys.push((key, true));
+                                        continue;
+                                    }
+                                    sess.state = TcpBridgeState::SocksConnect;
+                                    sess.last_active = Instant::now();
+                                } else {
                                     dead_tcp_keys.push((key, true));
                                     continue;
                                 }
-                                sess.state = TcpBridgeState::SocksConnect;
-                                sess.last_active = Instant::now();
                             }
                         }
                         Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
@@ -814,6 +871,40 @@ fn run_utun_loop(
                             dead_tcp_keys.push((key, true));
                             continue;
                         }
+                    }
+                }
+                TcpBridgeState::SocksClientTag => {
+                    let mut tmp = [0u8; 2];
+                    let need = 2usize.saturating_sub(sess.hs_buf.len());
+                    if need > 0 {
+                        match sess.stream.read(&mut tmp[..need]) {
+                            Ok(0) => {
+                                dead_tcp_keys.push((key, true));
+                                continue;
+                            }
+                            Ok(n) => {
+                                did_work = true;
+                                sess.hs_buf.extend_from_slice(&tmp[..n]);
+                            }
+                            Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                            Err(_) => {
+                                dead_tcp_keys.push((key, true));
+                                continue;
+                            }
+                        }
+                    }
+                    if sess.hs_buf.len() >= 2 {
+                        if sess.hs_buf[0] != 0x01 || sess.hs_buf[1] != 0x00 {
+                            dead_tcp_keys.push((key, true));
+                            continue;
+                        }
+                        sess.hs_buf.clear();
+                        if !send_socks5_connect(sess) {
+                            dead_tcp_keys.push((key, true));
+                            continue;
+                        }
+                        sess.state = TcpBridgeState::SocksConnect;
+                        sess.last_active = Instant::now();
                     }
                 }
                 TcpBridgeState::SocksConnect => {
@@ -1002,13 +1093,14 @@ fn evict_oldest_tcp_session(sessions: &mut HashMap<FlowKey, TcpProxySession>) {
     }
 }
 
-fn create_bound_udp_socket(uplink_iface: &str) -> std::io::Result<UdpSocket> {
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
+fn create_bound_udp_socket(uplink_iface: &str, is_v6: bool) -> std::io::Result<UdpSocket> {
+    let bind_addr = if is_v6 { "[::]:0" } else { "0.0.0.0:0" };
+    let sock = UdpSocket::bind(bind_addr)?;
     sock.set_nonblocking(true)?;
     #[cfg(unix)]
     {
         if !uplink_iface.is_empty() && uplink_iface != "auto" && uplink_iface != "lo0" {
-            let _ = darwin::bind_socket_if(sock.as_raw_fd(), false, uplink_iface);
+            let _ = darwin::bind_socket_if(sock.as_raw_fd(), is_v6, uplink_iface);
         }
     }
     Ok(sock)
@@ -1053,6 +1145,43 @@ pub fn internet_checksum(data: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+/// Builds an ICMP Type 3 Code 3 (Port Unreachable) packet for fast QUIC (UDP/443) rejection.
+pub fn build_icmp_port_unreachable(
+    client_ip: Ipv4Addr,
+    remote_ip: Ipv4Addr,
+    orig_ip_pkt: &[u8],
+) -> Option<Vec<u8>> {
+    if orig_ip_pkt.len() < 20 {
+        return None;
+    }
+    let ihl = ((orig_ip_pkt[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || orig_ip_pkt.len() < ihl {
+        return None;
+    }
+    let quote_len = (ihl + 8).min(orig_ip_pkt.len());
+    let mut icmp = Vec::with_capacity(8 + quote_len);
+    icmp.extend_from_slice(&[3u8, 3u8, 0, 0, 0, 0, 0, 0]);
+    icmp.extend_from_slice(&orig_ip_pkt[..quote_len]);
+    let csum = internet_checksum(&icmp);
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+
+    let total_len = (20 + icmp.len()) as u16;
+    let mut ip = vec![0u8; total_len as usize];
+    ip[0] = 0x45;
+    ip[1] = 0;
+    ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+    ip[4..6].copy_from_slice(&0u16.to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = IP_PROTO_ICMP;
+    ip[12..16].copy_from_slice(&remote_ip.octets());
+    ip[16..20].copy_from_slice(&client_ip.octets());
+    let ip_csum = internet_checksum(&ip[..20]);
+    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    ip[20..].copy_from_slice(&icmp);
+    Some(ip)
 }
 
 pub fn build_icmp_echo_reply(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, icmp: &[u8]) -> Option<Vec<u8>> {

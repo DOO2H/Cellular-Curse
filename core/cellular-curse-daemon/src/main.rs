@@ -1398,8 +1398,56 @@ async fn connect_upstream_configured(
         }
     }
 
-    // Automatic NAT64/OS-resolver recovery when direct IPv4 dialing hits ENETUNREACH (51) / EHOSTUNREACH (65)
+    // Automatic NAT64 & IPv6 recovery when IPv4 dialing hits ENETUNREACH (51) / EHOSTUNREACH (65)
     if saw_unreachable && !cfg.ipv6.force_block_ipv6_override {
+        let prefix = darwin::cached_nat64_prefix().unwrap_or(darwin::WELL_KNOWN_NAT64_PREFIX);
+        let mut nat64_v6_candidates: Vec<SocketAddr> = Vec::new();
+        for sa in &addrs {
+            if let IpAddr::V4(v4) = sa.ip() {
+                if let Some(native_v6) = dns::known_v6_dns_for_v4(v4) {
+                    let native_sa = SocketAddr::new(IpAddr::V6(native_v6), sa.port());
+                    if !addrs.contains(&native_sa) && !nat64_v6_candidates.contains(&native_sa) {
+                        nat64_v6_candidates.push(native_sa);
+                    }
+                }
+                let synth = darwin::synthesize_nat64_v6(v4, prefix);
+                let synth_sa = SocketAddr::new(IpAddr::V6(synth), sa.port());
+                if !addrs.contains(&synth_sa) && !nat64_v6_candidates.contains(&synth_sa) {
+                    nat64_v6_candidates.push(synth_sa);
+                }
+            }
+        }
+        // IPv6 sockets never enter IPv4 utun routes, so unbound fallback is loop-safe.
+        let v6_passes: Vec<&str> = if !detected_uplink.is_empty() && detected_uplink != "lo0" {
+            vec![detected_uplink, ""]
+        } else {
+            vec![""]
+        };
+        for uplink_fb in &v6_passes {
+            for &addr in &nat64_v6_candidates {
+                let Ok(sock) = TcpSocket::new_v6() else {
+                    continue;
+                };
+                #[cfg(unix)]
+                configure_socket_fd_pre_connect(
+                    sock.as_raw_fd(),
+                    true,
+                    cfg,
+                    is_client_flow,
+                    rule,
+                    uplink_fb,
+                );
+                if let Ok(Ok(stream)) =
+                    tokio::time::timeout(Duration::from_secs(5), sock.connect(addr)).await
+                {
+                    if cfg.performance.tcp_nodelay {
+                        let _ = stream.set_nodelay(true);
+                    }
+                    return Ok(stream);
+                }
+            }
+        }
+
         if let Ok(Ok(sys_iter)) = tokio::time::timeout(
             Duration::from_secs(4),
             lookup_host((clean_host, target_port)),
@@ -1411,28 +1459,34 @@ async fn connect_upstream_configured(
                     continue;
                 }
                 let is_v6 = addr.is_ipv6();
-                let Ok(sock) = (if is_v6 { TcpSocket::new_v6() } else { TcpSocket::new_v4() }) else {
-                    continue;
-                };
-                let fb_uplink = if utun_routing_active && !detected_uplink.is_empty() && detected_uplink != "lo0" {
-                    detected_uplink
+                let passes: Vec<&str> = if is_v6 {
+                    v6_passes.clone()
+                } else if utun_routing_active && !detected_uplink.is_empty() && detected_uplink != "lo0" {
+                    vec![detected_uplink]
                 } else {
-                    ""
+                    vec![""]
                 };
-                #[cfg(unix)]
-                configure_socket_fd_pre_connect(
-                    sock.as_raw_fd(),
-                    is_v6,
-                    cfg,
-                    is_client_flow,
-                    rule,
-                    fb_uplink,
-                );
-                if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(6), sock.connect(addr)).await {
-                    if cfg.performance.tcp_nodelay {
-                        let _ = stream.set_nodelay(true);
+                for fb_uplink in passes {
+                    let Ok(sock) = (if is_v6 { TcpSocket::new_v6() } else { TcpSocket::new_v4() }) else {
+                        continue;
+                    };
+                    #[cfg(unix)]
+                    configure_socket_fd_pre_connect(
+                        sock.as_raw_fd(),
+                        is_v6,
+                        cfg,
+                        is_client_flow,
+                        rule,
+                        fb_uplink,
+                    );
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(Duration::from_secs(6), sock.connect(addr)).await
+                    {
+                        if cfg.performance.tcp_nodelay {
+                            let _ = stream.set_nodelay(true);
+                        }
+                        return Ok(stream);
                     }
-                    return Ok(stream);
                 }
             }
         }
@@ -1540,7 +1594,8 @@ async fn relay_bidirectional(
             }
         });
 
-    let is_client_flow = !peer.ip().is_loopback();
+    let utun_ip_str = cfg.utun.tunnel_ip.trim();
+    let is_client_flow = !peer.ip().is_loopback() && client_ip != utun_ip_str;
     let (detected_uplink, nat64_detected) = {
         let c = ctx.caps.read().await;
         (
@@ -2112,7 +2167,7 @@ async fn handle_http_proxy_client(
             (target.to_string(), 443)
         };
         let _ = client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CellularCurse/2.3.0\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CellularCurse/2.4.0\r\n\r\n")
             .await;
         relay_bidirectional(
             ctx,
@@ -2147,7 +2202,7 @@ async fn handle_http_proxy_client(
 async fn handle_socks5_client(
     ctx: Arc<AppContext>,
     mut client: TcpStream,
-    peer: SocketAddr,
+    mut peer: SocketAddr,
 ) -> Result<(), String> {
     let gw_label = client
         .local_addr()
@@ -2163,10 +2218,28 @@ async fn handle_socks5_client(
         .read_exact(&mut methods)
         .await
         .map_err(|e| e.to_string())?;
-    client
-        .write_all(&[0x05, 0x00])
-        .await
-        .map_err(|e| e.to_string())?;
+    if peer.ip().is_loopback() && methods.contains(&0x80) {
+        client
+            .write_all(&[0x05, 0x80])
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tag = [0u8; 6];
+        client.read_exact(&mut tag).await.map_err(|e| e.to_string())?;
+        let real_ip = Ipv4Addr::new(tag[0], tag[1], tag[2], tag[3]);
+        let real_port = u16::from_be_bytes([tag[4], tag[5]]);
+        if !real_ip.is_unspecified() {
+            peer = SocketAddr::new(IpAddr::V4(real_ip), real_port);
+        }
+        client
+            .write_all(&[0x01, 0x00])
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        client
+            .write_all(&[0x05, 0x00])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await.map_err(|e| e.to_string())?;

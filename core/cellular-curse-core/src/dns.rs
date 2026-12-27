@@ -392,7 +392,7 @@ pub fn expand_dns_targets(addr_str: &str, nat64_prefix: Option<[u8; 12]>) -> Vec
 }
 
 #[cfg(feature = "encrypted-dns")]
-async fn connect_dns_tcp_bound(addr_str: &str, uplink: &str) -> Option<TcpStream> {
+async fn connect_dns_tcp_bound(addr_str: &str, uplink: &str, ipv6_only: bool) -> Option<TcpStream> {
     let nat64_prefix = darwin::cached_nat64_prefix();
     let mut candidates = expand_dns_targets(addr_str, nat64_prefix);
     if candidates.is_empty() {
@@ -404,7 +404,22 @@ async fn connect_dns_tcp_bound(addr_str: &str, uplink: &str) -> Option<TcpStream
             }
         }
     }
+    if ipv6_only {
+        if let Ok(SocketAddr::V4(sa4)) = addr_str.trim().parse::<SocketAddr>() {
+            let synth = darwin::synthesize_nat64_v6(
+                *sa4.ip(),
+                nat64_prefix.unwrap_or(darwin::WELL_KNOWN_NAT64_PREFIX),
+            );
+            let synth_sa = SocketAddr::new(IpAddr::V6(synth), sa4.port());
+            if !candidates.contains(&synth_sa) {
+                candidates.push(synth_sa);
+            }
+        }
+    }
     for target in candidates {
+        if ipv6_only && target.is_ipv4() {
+            continue;
+        }
         let sock = match if target.is_ipv6() {
             TcpSocket::new_v6()
         } else {
@@ -448,9 +463,10 @@ async fn forward_dot(query: &[u8], server_addr: &str, sni: &str) -> Option<Vec<u
 
     let io_future = async {
         let uplink_if = darwin::cached_uplink_iface();
-        let tcp = match connect_dns_tcp_bound(server_addr.trim(), &uplink_if).await {
+        let has_uplink = !uplink_if.is_empty() && uplink_if != "lo0";
+        let tcp = match connect_dns_tcp_bound(server_addr.trim(), &uplink_if, false).await {
             Some(s) => s,
-            None => connect_dns_tcp_bound(server_addr.trim(), "").await?,
+            None => connect_dns_tcp_bound(server_addr.trim(), "", has_uplink).await?,
         };
         let mut tls = connector.connect(server_name, tcp).await.ok()?;
         let len_prefix = (query.len() as u16).to_be_bytes();
@@ -496,9 +512,10 @@ async fn forward_doh(query: &[u8], doh_url: &str, doh_sni: &str) -> Option<Vec<u
 
     let io_future = async {
         let uplink_if = darwin::cached_uplink_iface();
-        let tcp = match connect_dns_tcp_bound(&dial_addr, &uplink_if).await {
+        let has_uplink = !uplink_if.is_empty() && uplink_if != "lo0";
+        let tcp = match connect_dns_tcp_bound(&dial_addr, &uplink_if, false).await {
             Some(s) => s,
-            None => connect_dns_tcp_bound(&dial_addr, "").await?,
+            None => connect_dns_tcp_bound(&dial_addr, "", has_uplink).await?,
         };
         let mut tls = connector.connect(server_name, tcp).await.ok()?;
         let req_head = format!(
@@ -556,6 +573,9 @@ async fn forward_upstream(query: &[u8], dns_cfg: &DnsConfig) -> Option<Vec<u8>> 
             if let Some(r) =
                 forward_dot(query, &dns_cfg.dot_secondary, &dns_cfg.dot_secondary_sni).await
             {
+                return Some(r);
+            }
+            if let Some(r) = forward_doh(query, &dns_cfg.doh_url, &dns_cfg.doh_sni).await {
                 return Some(r);
             }
             if dns_cfg.fallback_to_udp {
@@ -755,7 +775,12 @@ pub async fn run_smart_dns_server(
     }
 }
 
-async fn forward_udp_once(query: &[u8], upstream: &str, uplink_if: Option<&str>) -> Option<Vec<u8>> {
+async fn forward_udp_once(
+    query: &[u8],
+    upstream: &str,
+    uplink_if: Option<&str>,
+    ipv6_only: bool,
+) -> Option<Vec<u8>> {
     let nat64_prefix = darwin::cached_nat64_prefix();
     let mut targets = expand_dns_targets(upstream, nat64_prefix);
     if targets.is_empty() {
@@ -764,6 +789,9 @@ async fn forward_udp_once(query: &[u8], upstream: &str, uplink_if: Option<&str>)
         }
     }
     for target in targets {
+        if ipv6_only && target.is_ipv4() {
+            continue;
+        }
         let bind_local = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
         let Ok(sock) = UdpSocket::bind(bind_local).await else {
             continue;
@@ -791,12 +819,13 @@ async fn forward_udp_once(query: &[u8], upstream: &str, uplink_if: Option<&str>)
 
 async fn forward_udp(query: &[u8], upstream: &str) -> Option<Vec<u8>> {
     let uplink = darwin::cached_uplink_iface();
-    if !uplink.is_empty() && uplink != "lo0" {
-        if let Some(r) = forward_udp_once(query, upstream, Some(&uplink)).await {
+    let has_uplink = !uplink.is_empty() && uplink != "lo0";
+    if has_uplink {
+        if let Some(r) = forward_udp_once(query, upstream, Some(&uplink), false).await {
             return Some(r);
         }
     }
-    forward_udp_once(query, upstream, None).await
+    forward_udp_once(query, upstream, None, has_uplink).await
 }
 
 

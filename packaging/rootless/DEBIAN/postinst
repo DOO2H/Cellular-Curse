@@ -16,6 +16,7 @@ if [ -x /var/jb/bin/launchctl ] && [ -f "$PLIST" ]; then
         /var/jb/bin/launchctl bootout system/com.netpulse.daemon >/dev/null 2>&1 || true
         /var/jb/bin/launchctl bootout system/com.cellularcurse.daemon >/dev/null 2>&1 || true
         /var/jb/bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+        killall -9 cellular-curse-daemon >/dev/null 2>&1 || true
         sleep 1
         /var/jb/bin/launchctl bootstrap system "$PLIST" >/dev/null 2>&1 ||             /var/jb/bin/launchctl load -w "$PLIST" >/dev/null 2>&1 || true
     ) >/dev/null 2>&1 &

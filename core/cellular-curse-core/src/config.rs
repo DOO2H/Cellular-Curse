@@ -150,14 +150,14 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             strict_proxy_enabled: false,
-            system_proxy_enabled: false,
+            system_proxy_enabled: true,
             transparent_port: 10800,
             http_proxy_port: 10808,
             socks5_port: 10809,
             hotspot_interface: "bridge100".to_string(),
             uplink_interface: "auto".to_string(),
             client_isolation: false,
-            block_quic_udp443: false,
+            block_quic_udp443: true,
             block_metered_updates: false,
         }
     }
@@ -181,9 +181,9 @@ impl Default for AntiDpiConfig {
         Self {
             enabled_iphone: true,
             enabled_clients: true,
-            mode: AntiDpiMode::TlsRecordSplit,
+            mode: AntiDpiMode::TlsMultiSplit,
             split_pos: 2,
-            split_delay_ms: 0,
+            split_delay_ms: 2,
             http_host_split: true,
             fake_ttl_enabled: false,
             fake_ttl_value: 3,
@@ -232,7 +232,7 @@ impl Default for Ipv6Config {
     fn default() -> Self {
         Self {
             iphone_ipv6_enabled: true,
-            clients_ipv6_enabled: true,
+            clients_ipv6_enabled: false,
             nat64_safety_guard: true,
             force_block_ipv6_override: false,
             fast_reject: true,
@@ -341,11 +341,11 @@ pub struct UtunConfig {
 impl Default for UtunConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             tunnel_ip: "198.18.0.1".to_string(),
             peer_ip: "198.18.0.2".to_string(),
             mtu: 1420,
-            capture_default_route: false,
+            capture_default_route: true,
             intercept_dns: true,
             relay_udp: true,
             drop_ipv6_in_tunnel: false,

@@ -859,24 +859,37 @@ fn is_usable_interface_addr(i: &InterfaceAddr) -> bool {
     }
 }
 
+/// RFC 6052 Well-Known NAT64 /96 prefix (`64:ff9b::/96`).
+pub const WELL_KNOWN_NAT64_PREFIX: [u8; 12] = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0];
+
 /// Selects the best active outbound uplink interface by inspecting actual usable IPv4/IPv6 addresses.
+/// Strictly prefers `pdp_ip0` (primary cellular internet PDP context, even when IPv6-only/NAT64)
+/// over auxiliary IMS/VoLTE contexts (`pdp_ip1`/`pdp_ip2`) that return ENETUNREACH for internet traffic.
 pub fn select_best_uplink(interfaces: &[InterfaceAddr]) -> String {
-    if let Some(pdp) = interfaces
+    if interfaces
         .iter()
-        .find(|i| i.name.starts_with("pdp_ip") && i.family == "v4" && is_usable_interface_addr(i))
-        .or_else(|| {
-            interfaces
-                .iter()
-                .find(|i| i.name.starts_with("pdp_ip") && is_usable_interface_addr(i))
-        })
+        .any(|i| i.name == "pdp_ip0" && is_usable_interface_addr(i))
     {
-        return pdp.name.clone();
+        return "pdp_ip0".to_string();
     }
-    if let Some(wifi) = interfaces
+    if interfaces
         .iter()
-        .find(|i| i.name == "en0" && is_usable_interface_addr(i))
+        .any(|i| i.name == "en0" && is_usable_interface_addr(i))
     {
-        return wifi.name.clone();
+        return "en0".to_string();
+    }
+    let mut pdp_candidates: Vec<&InterfaceAddr> = interfaces
+        .iter()
+        .filter(|i| i.name.starts_with("pdp_ip") && is_usable_interface_addr(i))
+        .collect();
+    pdp_candidates.sort_by_key(|i| {
+        i.name
+            .trim_start_matches("pdp_ip")
+            .parse::<u32>()
+            .unwrap_or(u32::MAX)
+    });
+    if let Some(pdp) = pdp_candidates.first() {
+        return pdp.name.clone();
     }
     if let Some(other) = interfaces.iter().find(|i| {
         !i.name.starts_with("lo")
@@ -884,6 +897,8 @@ pub fn select_best_uplink(interfaces: &[InterfaceAddr]) -> String {
             && !i.name.starts_with("utun")
             && !i.name.starts_with("awdl")
             && !i.name.starts_with("llw")
+            && !i.name.starts_with("ipsec")
+            && !i.name.starts_with("anpi")
             && is_usable_interface_addr(i)
     }) {
         return other.name.clone();
