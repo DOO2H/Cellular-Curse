@@ -1,11 +1,15 @@
 use crate::config::{DnsConfig, DnsUpstreamMode, CellularCurseConfig};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use crate::darwin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(feature = "encrypted-dns")]
+use crate::darwin;
+#[cfg(feature = "encrypted-dns")]
+use std::sync::OnceLock;
+#[cfg(all(unix, feature = "encrypted-dns"))]
 use std::os::fd::AsRawFd;
+#[cfg(feature = "encrypted-dns")]
 use tokio::net::TcpSocket;
 
 static DNS_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -341,6 +345,7 @@ fn build_rustls_client_config(alpn: Vec<Vec<u8>>) -> Option<Arc<rustls::ClientCo
     make(alpn)
 }
 
+#[cfg(feature = "encrypted-dns")]
 async fn connect_dns_tcp_bound(addr_str: &str, uplink: &str) -> Option<TcpStream> {
     let mut addrs = tokio::net::lookup_host(addr_str).await.ok()?;
     let target = addrs.next()?;

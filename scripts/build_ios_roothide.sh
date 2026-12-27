@@ -102,8 +102,7 @@ DEB_ROOT="$STAGE_DIR/deb"
 mkdir -p     "$DEB_ROOT/DEBIAN"     "$DEB_ROOT/usr/bin"     "$DEB_ROOT/usr/libexec"     "$DEB_ROOT/Applications"     "$DEB_ROOT/Library/LaunchDaemons"     "$DEB_ROOT/etc/cellular-curse"     "$DEB_ROOT/var/log/cellular-curse"
 
 for f in control conffiles postinst prerm postrm; do
-    tr -d '
-' < "$PKG_ROOT_SRC/DEBIAN/$f" > "$DEB_ROOT/DEBIAN/$f"
+    tr -d '\r' < "$PKG_ROOT_SRC/DEBIAN/$f" > "$DEB_ROOT/DEBIAN/$f"
 done
 chmod 0755 "$DEB_ROOT/DEBIAN" "$DEB_ROOT/DEBIAN/postinst" "$DEB_ROOT/DEBIAN/prerm" "$DEB_ROOT/DEBIAN/postrm"
 chmod 0644 "$DEB_ROOT/DEBIAN/control" "$DEB_ROOT/DEBIAN/conffiles"
@@ -114,8 +113,7 @@ cp "$BIN_DIR/cellular-curse-probe" "$DEB_ROOT/usr/bin/cellular-curse-probe"
 chmod 0755 "$DEB_ROOT/usr/libexec/cellular-curse-daemon" "$DEB_ROOT"/usr/bin/cellular-curse-*
 
 if [[ -f "$PKG_ROOT_SRC/etc/cellular-curse/config.toml" ]]; then
-    tr -d '
-' < "$PKG_ROOT_SRC/etc/cellular-curse/config.toml" > "$DEB_ROOT/etc/cellular-curse/config.toml"
+    tr -d '\r' < "$PKG_ROOT_SRC/etc/cellular-curse/config.toml" > "$DEB_ROOT/etc/cellular-curse/config.toml"
     chmod 0644 "$DEB_ROOT/etc/cellular-curse/config.toml"
 fi
 
