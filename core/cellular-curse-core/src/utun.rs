@@ -671,7 +671,7 @@ fn run_utun_loop(
                                     sess.local_seq,
                                     sess.client_ack,
                                     TCP_FLAG_SYN | TCP_FLAG_ACK,
-                                    calc_tcp_window(sess),
+                                    calc_tcp_window(&sess),
                                     true,
                                     &[],
                                 );

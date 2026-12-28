@@ -2114,11 +2114,12 @@ fn normalize_explicit_http_request(buf: &[u8], target: &str) -> Vec<u8> {
             } else {
                 target
             };
-            *first = if rest.is_empty() {
+            let new_first = if rest.is_empty() {
                 format!("{method} {origin}")
             } else {
                 format!("{method} {origin} {rest}")
             };
+            *first = new_first;
         }
     }
     lines
