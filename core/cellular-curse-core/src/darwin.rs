@@ -161,6 +161,13 @@ mod ffi {
             ifname: *const c_char,
             err_out: *mut i32,
         ) -> i32;
+        fn np_tcp_connect_bound_v4(
+            ip_host: u32,
+            port_host: u16,
+            ifname: *const c_char,
+            timeout_ms: i32,
+            err_out: *mut i32,
+        ) -> i32;
         fn np_set_socket_ttl(
             fd: i32,
             is_v6: i32,
@@ -373,6 +380,20 @@ mod ffi {
             )
         };
         if ok == 1 { Ok(()) } else { Err(err) }
+    }
+
+    pub fn tcp_connect_bound_v4(
+        ip: std::net::Ipv4Addr,
+        port: u16,
+        ifname: &str,
+        timeout_ms: i32,
+    ) -> Result<i32, i32> {
+        let c = CString::new(ifname).map_err(|_| 22)?;
+        let mut err = 0i32;
+        let fd = unsafe {
+            np_tcp_connect_bound_v4(u32::from(ip), port, c.as_ptr(), timeout_ms, &mut err)
+        };
+        if fd >= 0 { Ok(fd) } else { Err(err) }
     }
 
     pub fn set_socket_ttl(fd: i32, is_v6: bool, ttl: u8) -> Result<(), i32> {
@@ -640,6 +661,14 @@ mod ffi {
     ) -> Result<(), i32> {
         Ok(())
     }
+    pub fn tcp_connect_bound_v4(
+        _ip: std::net::Ipv4Addr,
+        _port: u16,
+        _ifname: &str,
+        _timeout_ms: i32,
+    ) -> Result<i32, i32> {
+        Err(38)
+    }
     pub fn set_socket_ttl(
         _fd: i32,
         _is_v6: bool,
@@ -766,6 +795,15 @@ pub fn list_interfaces() -> Vec<InterfaceAddr> {
 
 pub fn bind_socket_if(fd: i32, is_v6: bool, ifname: &str) -> Result<(), i32> {
     ffi::bind_socket_if(fd, is_v6, ifname)
+}
+
+pub fn tcp_connect_bound_v4(
+    ip: Ipv4Addr,
+    port: u16,
+    ifname: &str,
+    timeout_ms: i32,
+) -> Result<i32, i32> {
+    ffi::tcp_connect_bound_v4(ip, port, ifname, timeout_ms)
 }
 
 pub fn set_socket_ttl(fd: i32, is_v6: bool, ttl: u8) -> Result<(), i32> {

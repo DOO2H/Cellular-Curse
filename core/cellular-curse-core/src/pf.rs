@@ -129,7 +129,10 @@ pub fn generate_anchor_rules_with_gateway(
         ));
         if cfg.proxy.block_quic_udp443 {
             lines.push(
-                "block drop out quick proto udp from any to any port 443".to_string(),
+                "block drop out quick inet proto udp from ! 127.0.0.1 to any port 443".to_string(),
+            );
+            lines.push(
+                "block drop out quick inet6 proto udp from ! ::1 to any port 443".to_string(),
             );
         }
     }
@@ -204,7 +207,7 @@ pub fn apply_kernel_sysctl(cfg: &CellularCurseConfig) {
 
     if cfg.effective_block_clients_ipv6() {
         let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
-    } else {
+    } else if !cfg.safe_standby {
         let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 1);
     }
 }
@@ -395,5 +398,14 @@ mod tests {
         assert!(rules.contains("port { 80, 443, 8080, 8443 } -> 172.20.10.1 port 10800"));
         assert!(rules.contains("port 53 -> 172.20.10.1 port 10553"));
         assert!(rules.contains("on bridge100 proto udp to any port 443"));
+    }
+
+    #[test]
+    fn quic_outbound_block_exempts_loopback_v4_and_v6() {
+        let mut cfg = CellularCurseConfig::default();
+        cfg.proxy.block_quic_udp443 = true;
+        let rules = generate_anchor_rules_with_gateway(&cfg, false, "172.20.10.1", "172.20.10.0/24");
+        assert!(rules.contains("block drop out quick inet proto udp from ! 127.0.0.1 to any port 443"));
+        assert!(rules.contains("block drop out quick inet6 proto udp from ! ::1 to any port 443"));
     }
 }

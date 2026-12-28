@@ -1,4 +1,13 @@
-# Cellular Curse v2.4.0 (iOS RootHide & Rootless)
+# Cellular Curse v2.5.0 (iOS RootHide & Rootless)
+
+## أبرز ما هو جديد في الإصدار v2.5.0
+- **إصلاح حماية NAT64 في Smart DNS (`dns.rs`):** تمرير حالة `cached_nat64_prefix()` إلى `effective_block_iphone_ipv6(nat64_active)` لمنع حجب سجلات `AAAA`/`HTTPS` على شبكات IPv6-only/NAT64 عند تفعيل حارس الأمان.
+- **تحسين محرك `utun` (`utun.rs` + `darwin_net.c` + `darwin.rs`):**
+  - استعلامات DNS غير حاجبة (`PendingDnsQuery`) داخل حلقة `utun` لمنع تجمّد نقل الحزم.
+  - نافذة TCP ديناميكية (`calc_tcp_window`) ومعالجة دقيقة لإعادة استخدام المنافذ عبر التحقق من `expected_isn` عند استقبال `SYN`.
+  - ربط مقبس TCP بواجهة `uplink_iface` قبل `connect()` عبر `np_tcp_connect_bound_v4` (`IP_BOUND_IF`) لمنع حلقات التوجيه.
+- **إصلاحات قواعد PF والـ sysctl (`pf.rs`):** استثناء `127.0.0.1` و`::1` من قاعدة حظر QUIC (`inet` و`inet6`) وعدم إعادة تفعيل `net.inet6.ip6.forwarding` أثناء وضع الاستعداد الآمن (`safe_standby`).
+- **إصلاحات بروكسي HTTP وواجهة التحكم (`main.rs`):** تطبيع مسار طلبات HTTP Proxy الصريحة بدون تسريب ذاكرة وإزالة ترويسة `Proxy-Connection`، وتصحيح ترويسة CORS (`X-CellularCurse-Password`)، وقراءة إصدار `Proxy-Agent` ديناميكياً من `CARGO_PKG_VERSION`.
 
 ## أبرز ما هو جديد في الإصدار v2.4.0
 - **استعادة فك الحجب الكامل على الآيفون مع دعم NAT64/IPv6-only (`darwin.rs` + `dns.rs` + `main.rs`):**

@@ -2096,6 +2096,39 @@ async fn handle_transparent_client(
     .await
 }
 
+fn normalize_explicit_http_request(buf: &[u8], target: &str) -> Vec<u8> {
+    let raw = String::from_utf8_lossy(buf);
+    let mut lines: Vec<String> = raw.split("\r\n").map(|s| s.to_string()).collect();
+    if let Some(first) = lines.first_mut() {
+        let mut parts = first.split_whitespace();
+        if let (Some(method), Some(uri)) = (parts.next(), parts.next()) {
+            let rest = parts.collect::<Vec<_>>().join(" ");
+            let origin = if let Some(after_scheme) = uri
+                .strip_prefix("http://")
+                .or_else(|| uri.strip_prefix("HTTP://"))
+            {
+                after_scheme
+                    .find('/')
+                    .map(|idx| &after_scheme[idx..])
+                    .unwrap_or("/")
+            } else {
+                target
+            };
+            *first = if rest.is_empty() {
+                format!("{method} {origin}")
+            } else {
+                format!("{method} {origin} {rest}")
+            };
+        }
+    }
+    lines
+        .into_iter()
+        .filter(|l| !l.to_ascii_lowercase().starts_with("proxy-connection:"))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        .into_bytes()
+}
+
 fn parse_http_host_and_port(req_text: &str, target_uri: &str) -> Option<(String, u16)> {
     // 1. Check absolute URI like "http://example.com:8080/path"
     if let Some(rest) = target_uri
@@ -2167,7 +2200,7 @@ async fn handle_http_proxy_client(
             (target.to_string(), 443)
         };
         let _ = client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: CellularCurse/2.4.0\r\n\r\n")
+            .write_all(format!("HTTP/1.1 200 Connection Established\r\nProxy-Agent: CellularCurse/{}\r\n\r\n", env!("CARGO_PKG_VERSION")).as_bytes())
             .await;
         relay_bidirectional(
             ctx,
@@ -2184,6 +2217,7 @@ async fn handle_http_proxy_client(
     } else {
         let (host, port) = parse_http_host_and_port(&text, target)
             .ok_or_else(|| "missing Host header".to_string())?;
+        let normalized_buf = normalize_explicit_http_request(&buf, target);
         relay_bidirectional(
             ctx,
             client,
@@ -2191,7 +2225,7 @@ async fn handle_http_proxy_client(
             host,
             String::new(),
             port,
-            buf,
+            normalized_buf,
             "http-proxy",
             &gw_label,
         )
@@ -3096,9 +3130,33 @@ async fn handle_api_client(
     };
 
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Cellular Curse-Password\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n{resp_body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-CellularCurse-Password, X-NetPulse-Password\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
     );
     let _ = stream.write_all(resp.as_bytes()).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_explicit_http_request_rewrites_uri_and_strips_proxy_connection() {
+        let raw = b"GET http://example.com:8080/test?a=1 HTTP/1.1\r\nHost: example.com:8080\r\nProxy-Connection: keep-alive\r\nUser-Agent: Test\r\n\r\n";
+        let out = normalize_explicit_http_request(raw, "http://example.com:8080/test?a=1");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.starts_with("GET /test?a=1 HTTP/1.1\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("proxy-connection:"));
+        assert!(text.contains("Host: example.com:8080\r\n"));
+        assert!(text.contains("User-Agent: Test\r\n"));
+    }
+
+    #[test]
+    fn normalize_explicit_http_request_handles_root_path() {
+        let raw = b"GET http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let out = normalize_explicit_http_request(raw, "http://example.com");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.starts_with("GET / HTTP/1.1\r\n"));
+    }
 }

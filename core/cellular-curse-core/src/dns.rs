@@ -703,9 +703,10 @@ pub async fn run_smart_dns_server(
                 }
             }
 
+            let nat64_active = darwin::cached_nat64_prefix().is_some();
             let peer_blocks_v6 = cfg_now.ipv6.strip_aaaa_globally
                 || (is_client_peer && cfg_now.effective_block_clients_ipv6())
-                || (!is_client_peer && !cfg_now.ipv6.iphone_ipv6_enabled && !cfg_now.safe_standby);
+                || (!is_client_peer && cfg_now.effective_block_iphone_ipv6(nat64_active));
 
             // Block AAAA (28) AND HTTPS/SVCB (65/64) records carrying ipv6hint when IPv6 is disabled
             if peer_blocks_v6 && (q.qtype == 28 || q.qtype == 65 || q.qtype == 64) {

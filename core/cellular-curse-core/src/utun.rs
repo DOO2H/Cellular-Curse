@@ -6,6 +6,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+use std::os::fd::FromRawFd;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -384,6 +386,15 @@ struct UdpNatSession {
     last_active: Instant,
 }
 
+struct PendingDnsQuery {
+    socket: UdpSocket,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    created_at: Instant,
+}
+
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
 struct FlowKey {
     client_ip: Ipv4Addr,
@@ -414,6 +425,13 @@ struct TcpProxySession {
     to_upstream: Vec<u8>,
     fin_sent: bool,
     last_active: Instant,
+}
+
+fn calc_tcp_window(sess: &TcpProxySession) -> u16 {
+    const MAX_BUF: usize = 262_144;
+    let used = sess.to_upstream.len().min(MAX_BUF);
+    let avail = MAX_BUF - used;
+    (avail.min(65535)) as u16
 }
 
 impl TcpProxySession {
@@ -468,7 +486,7 @@ fn open_tcp_bridge_stream(
     socks5_port: u16,
     remote_ip: Ipv4Addr,
     remote_port: u16,
-    _uplink_iface: &str,
+    uplink_iface: &str,
 ) -> Option<(TcpStream, bool)> {
     if socks5_port > 0 {
         let proxy_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, socks5_port));
@@ -481,13 +499,26 @@ fn open_tcp_bridge_stream(
         }
         return None;
     }
-    let target = SocketAddr::V4(SocketAddrV4::new(remote_ip, remote_port));
-    if let Ok(stream) = TcpStream::connect_timeout(&target, Duration::from_millis(800)) {
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_nonblocking(true);
-        return Some((stream, false));
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if !uplink_iface.is_empty() && uplink_iface != "auto" && uplink_iface != "lo0" {
+        if let Ok(raw_fd) = darwin::tcp_connect_bound_v4(remote_ip, remote_port, uplink_iface, 800) {
+            let sock = unsafe { TcpStream::from_raw_fd(raw_fd) };
+            let _ = sock.set_nodelay(true);
+            let _ = sock.set_nonblocking(true);
+            return Some((sock, false));
+        }
+        return None;
     }
-    None
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    let _ = uplink_iface;
+    let target = SocketAddr::V4(SocketAddrV4::new(remote_ip, remote_port));
+    let sock = match TcpStream::connect_timeout(&target, Duration::from_millis(800)) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_nonblocking(true);
+    Some((sock, false))
 }
 
 fn send_socks5_connect(sess: &mut TcpProxySession) -> bool {
@@ -516,6 +547,7 @@ fn run_utun_loop(
     let mut tcp_rx_buf = vec![0u8; TCP_MAX_SEG_PAYLOAD];
     let mut udp_sessions: HashMap<FlowKey, UdpNatSession> = HashMap::new();
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
+    let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
     let mut last_gc = Instant::now();
     let mut seq_seed: u32 = 0x1020_3040;
 
@@ -594,22 +626,31 @@ fn run_utun_loop(
                         }
 
                         if (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0 {
-                            if let Some(existing) = tcp_sessions.get_mut(&key) {
-                                let syn_ack = build_ipv4_tcp_packet(
-                                    existing.remote_ip,
-                                    existing.remote_port,
-                                    existing.client_ip,
-                                    existing.client_port,
-                                    existing.local_seq.wrapping_sub(1),
-                                    existing.client_ack,
-                                    TCP_FLAG_SYN | TCP_FLAG_ACK,
-                                    65535,
-                                    true,
-                                    &[],
-                                );
-                                let _ = write_utun_ipv4(fd, &syn_ack, metrics);
-                                existing.last_active = Instant::now();
-                                continue;
+                            if let Some(existing) = tcp_sessions.get(&key) {
+                                let expected_isn = existing.client_ack.wrapping_sub(1);
+                                if seq_num == expected_isn {
+                                    let win = calc_tcp_window(existing);
+                                    let syn_ack = build_ipv4_tcp_packet(
+                                        existing.remote_ip,
+                                        existing.remote_port,
+                                        existing.client_ip,
+                                        existing.client_port,
+                                        existing.local_seq.wrapping_sub(1),
+                                        existing.client_ack,
+                                        TCP_FLAG_SYN | TCP_FLAG_ACK,
+                                        win,
+                                        true,
+                                        &[],
+                                    );
+                                    let _ = write_utun_ipv4(fd, &syn_ack, metrics);
+                                    if let Some(ex) = tcp_sessions.get_mut(&key) {
+                                        ex.last_active = Instant::now();
+                                    }
+                                    continue;
+                                } else {
+                                    tcp_sessions.remove(&key);
+                                    metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
+                                }
                             }
 
                             if tcp_sessions.len() >= MAX_TCP_SESSIONS {
@@ -630,7 +671,7 @@ fn run_utun_loop(
                                     sess.local_seq,
                                     sess.client_ack,
                                     TCP_FLAG_SYN | TCP_FLAG_ACK,
-                                    65535,
+                                    calc_tcp_window(sess),
                                     true,
                                     &[],
                                 );
@@ -676,7 +717,7 @@ fn run_utun_loop(
                                     sess.local_seq,
                                     sess.client_ack,
                                     TCP_FLAG_ACK,
-                                    65535,
+                                    calc_tcp_window(sess),
                                     false,
                                     &[],
                                 );
@@ -701,7 +742,7 @@ fn run_utun_loop(
                                         seq_now,
                                         sess.client_ack,
                                         TCP_FLAG_FIN | TCP_FLAG_ACK,
-                                        65535,
+                                        calc_tcp_window(sess),
                                         false,
                                         &[],
                                     );
@@ -744,11 +785,20 @@ fn run_utun_loop(
                         }
 
                         if dst_port == 53 && utun_cfg.intercept_dns && dns_enabled {
-                            if let Some(dns_resp) = query_local_dns(dns_port, payload) {
-                                let resp_ip =
-                                    build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &dns_resp);
-                                if write_utun_ipv4(fd, &resp_ip, metrics) {
-                                    metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                            if pending_dns.len() < 256 {
+                                if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+                                    let _ = sock.set_nonblocking(true);
+                                    let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, dns_port));
+                                    if sock.send_to(payload, target).is_ok() {
+                                        pending_dns.push(PendingDnsQuery {
+                                            socket: sock,
+                                            client_ip: src_ip,
+                                            client_port: src_port,
+                                            dst_ip,
+                                            dst_port,
+                                            created_at: Instant::now(),
+                                        });
+                                    }
                                 }
                             }
                             continue;
@@ -965,7 +1015,7 @@ fn run_utun_loop(
                                         sess.local_seq,
                                         sess.client_ack,
                                         TCP_FLAG_FIN | TCP_FLAG_ACK,
-                                        65535,
+                                        calc_tcp_window(sess),
                                         false,
                                         &[],
                                     );
@@ -986,7 +1036,7 @@ fn run_utun_loop(
                                     sess.local_seq,
                                     sess.client_ack,
                                     TCP_FLAG_PSH | TCP_FLAG_ACK,
-                                    65535,
+                                    calc_tcp_window(sess),
                                     false,
                                     &tcp_rx_buf[..n],
                                 );
@@ -1032,6 +1082,35 @@ fn run_utun_loop(
                 }
             }
             metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
+        }
+
+        // 2b. Poll non-blocking DNS queries
+        if !pending_dns.is_empty() {
+            let mut keep_dns = Vec::with_capacity(pending_dns.len());
+            for q in pending_dns {
+                match q.socket.recv_from(&mut udp_rx_buf) {
+                    Ok((n, _)) if n > 0 => {
+                        did_work = true;
+                        let resp_ip = build_ipv4_udp_packet(
+                            q.dst_ip,
+                            q.dst_port,
+                            q.client_ip,
+                            q.client_port,
+                            &udp_rx_buf[..n],
+                        );
+                        if write_utun_ipv4(fd, &resp_ip, metrics) {
+                            metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                        if q.created_at.elapsed() < Duration::from_millis(950) {
+                            keep_dns.push(q);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pending_dns = keep_dns;
         }
 
         // 3. Poll active UDP NAT sockets for return traffic
@@ -1104,17 +1183,6 @@ fn create_bound_udp_socket(uplink_iface: &str, is_v6: bool) -> std::io::Result<U
         }
     }
     Ok(sock)
-}
-
-fn query_local_dns(dns_port: u16, query: &[u8]) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(900)));
-    let _ = sock.set_write_timeout(Some(Duration::from_millis(400)));
-    let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, dns_port));
-    sock.send_to(query, target).ok()?;
-    let mut buf = [0u8; 4096];
-    let (n, _) = sock.recv_from(&mut buf).ok()?;
-    Some(buf[..n].to_vec())
 }
 
 fn write_utun_ipv4(fd: i32, ip_pkt: &[u8], metrics: &UtunMetrics) -> bool {
@@ -1375,5 +1443,24 @@ mod tests {
         pseudo.extend_from_slice(&(24u16).to_be_bytes());
         pseudo.extend_from_slice(&pkt[20..]);
         assert_eq!(internet_checksum(&pseudo), 0);
+    }
+
+    #[test]
+    fn calc_tcp_window_clamps_and_reduces_with_backpressure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stream = TcpStream::connect(addr).expect("connect");
+        let key = FlowKey {
+            client_ip: Ipv4Addr::new(198, 18, 0, 1),
+            client_port: 40000,
+            remote_ip: Ipv4Addr::new(1, 1, 1, 1),
+            remote_port: 443,
+        };
+        let mut sess = TcpProxySession::new(stream, false, key, 100, 200);
+        assert_eq!(calc_tcp_window(&sess), 65535);
+        sess.to_upstream = vec![0u8; 260_000];
+        assert_eq!(calc_tcp_window(&sess), 2144);
+        sess.to_upstream = vec![0u8; 300_000];
+        assert_eq!(calc_tcp_window(&sess), 0);
     }
 }

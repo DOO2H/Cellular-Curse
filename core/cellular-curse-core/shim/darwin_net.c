@@ -6,6 +6,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1244,4 +1245,86 @@ int32_t np_close_fd(int32_t fd) {
         return 1;
     }
     return close(fd) == 0 ? 1 : 0;
+}
+
+int32_t np_tcp_connect_bound_v4(
+    uint32_t ip_host,
+    uint16_t port_host,
+    const char *ifname,
+    int32_t timeout_ms,
+    int32_t *err_out
+) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (err_out != NULL) {
+            *err_out = errno;
+        }
+        return -1;
+    }
+
+    if (ifname != NULL && ifname[0] != '\0') {
+        int32_t bind_err = 0;
+        if (!np_bind_socket_if(fd, 0, ifname, &bind_err)) {
+            close(fd);
+            if (err_out != NULL) {
+                *err_out = bind_err;
+            }
+            return -1;
+        }
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port_host);
+    sin.sin_addr.s_addr = htonl(ip_host);
+
+    int rc = connect(fd, (struct sockaddr *)&sin, sizeof(sin));
+    if (rc < 0 && errno != EINPROGRESS) {
+        int saved = errno;
+        close(fd);
+        if (err_out != NULL) {
+            *err_out = saved;
+        }
+        return -1;
+    }
+
+    if (rc < 0) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int wait_ms = timeout_ms > 0 ? timeout_ms : 800;
+        int prc = poll(&pfd, 1, wait_ms);
+        if (prc <= 0) {
+            int saved = (prc == 0) ? ETIMEDOUT : errno;
+            close(fd);
+            if (err_out != NULL) {
+                *err_out = saved;
+            }
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t so_len = (socklen_t)sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) < 0 || so_err != 0) {
+            int saved = (so_err != 0) ? so_err : errno;
+            close(fd);
+            if (err_out != NULL) {
+                *err_out = saved;
+            }
+            return -1;
+        }
+    }
+
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (err_out != NULL) {
+        *err_out = 0;
+    }
+    return (int32_t)fd;
 }
