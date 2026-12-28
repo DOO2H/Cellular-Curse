@@ -207,6 +207,20 @@ mod ffi {
             orig_ip_be_out: *mut u32,
             orig_port_be_out: *mut u16,
         ) -> i32;
+        fn np_interface_ipv4_cidr(
+            ifname: *const c_char,
+            ip_out: *mut c_char,
+            ip_len: usize,
+            cidr_out: *mut c_char,
+            cidr_len: usize,
+        ) -> i32;
+        fn np_open_bpf_iface(
+            ifname: *const c_char,
+            buflen_out: *mut i32,
+            err_out: *mut i32,
+        ) -> i32;
+        fn np_bpf_read(fd: i32, buf: *mut u8, len: usize, err_out: *mut i32) -> i32;
+        fn np_bpf_write(fd: i32, buf: *const u8, len: usize, err_out: *mut i32) -> i32;
     }
 
     pub fn sysctl_get_i32(name: &str) -> Option<i32> {
@@ -504,6 +518,67 @@ mod ffi {
         }
     }
 
+    pub fn interface_ipv4_cidr(ifname: &str) -> Option<(String, String)> {
+        let c = CString::new(ifname).ok()?;
+        let mut ip_buf = [0u8; 64];
+        let mut cidr_buf = [0u8; 64];
+        let ok = unsafe {
+            np_interface_ipv4_cidr(
+                c.as_ptr(),
+                ip_buf.as_mut_ptr() as *mut c_char,
+                ip_buf.len(),
+                cidr_buf.as_mut_ptr() as *mut c_char,
+                cidr_buf.len(),
+            )
+        };
+        if ok == 1 {
+            let ip = unsafe { CStr::from_ptr(ip_buf.as_ptr() as *const c_char) }
+                .to_string_lossy()
+                .to_string();
+            let cidr = unsafe { CStr::from_ptr(cidr_buf.as_ptr() as *const c_char) }
+                .to_string_lossy()
+                .to_string();
+            if !ip.is_empty() && !cidr.is_empty() {
+                return Some((ip, cidr));
+            }
+        }
+        None
+    }
+
+    pub fn open_bpf_iface(ifname: &str) -> Result<(i32, usize), i32> {
+        let c = CString::new(ifname).map_err(|_| 22)?;
+        let mut buflen = 0i32;
+        let mut err = 0i32;
+        let fd = unsafe { np_open_bpf_iface(c.as_ptr(), &mut buflen, &mut err) };
+        if fd >= 0 {
+            let blen = if buflen > 0 { buflen as usize } else { 32768 };
+            Ok((fd, blen))
+        } else {
+            Err(err)
+        }
+    }
+
+    pub fn bpf_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+        let mut err = 0i32;
+        let n = unsafe { np_bpf_read(fd, buf.as_mut_ptr(), buf.len(), &mut err) };
+        if n >= 0 {
+            Ok(n as usize)
+        } else {
+            Err(err)
+        }
+    }
+
+    pub fn bpf_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
+        let mut err = 0i32;
+        let n = unsafe { np_bpf_write(fd, buf.as_ptr(), buf.len(), &mut err) };
+        if n >= 0 {
+            Ok(n as usize)
+        } else {
+            Err(err)
+        }
+    }
+
+
     pub fn open_utun() -> Result<(i32, String), i32> {
         let mut name_buf = [0 as c_char; 32];
         let mut err: i32 = 0;
@@ -716,6 +791,23 @@ mod ffi {
         None
     }
 
+    pub fn interface_ipv4_cidr(_ifname: &str) -> Option<(String, String)> {
+        None
+    }
+
+    pub fn open_bpf_iface(_ifname: &str) -> Result<(i32, usize), i32> {
+        Err(78)
+    }
+
+    pub fn bpf_read(_fd: i32, _buf: &mut [u8]) -> Result<usize, i32> {
+        Err(78)
+    }
+
+    pub fn bpf_write(_fd: i32, _buf: &[u8]) -> Result<usize, i32> {
+        Err(78)
+    }
+
+
     pub fn open_utun() -> Result<(i32, String), i32> {
         Err(45)
     }
@@ -841,6 +933,23 @@ pub fn keep_awake_set(enable: bool) -> bool {
 pub fn pf_natlook_v4(src: SocketAddr, dst: SocketAddr) -> Option<SocketAddr> {
     ffi::pf_natlook_v4(src, dst)
 }
+
+pub fn interface_ipv4_cidr(ifname: &str) -> Option<(String, String)> {
+    ffi::interface_ipv4_cidr(ifname)
+}
+
+pub fn open_bpf_iface(ifname: &str) -> Result<(i32, usize), i32> {
+    ffi::open_bpf_iface(ifname)
+}
+
+pub fn bpf_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    ffi::bpf_read(fd, buf)
+}
+
+pub fn bpf_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
+    ffi::bpf_write(fd, buf)
+}
+
 
 pub fn open_utun() -> Result<(i32, String), i32> {
     ffi::open_utun()

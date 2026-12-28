@@ -21,8 +21,8 @@ const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
 const UDP_SESSION_IDLE_SECS: u64 = 45;
 const TCP_SESSION_IDLE_SECS: u64 = 75;
-const MAX_UDP_SESSIONS: usize = 256;
-const MAX_TCP_SESSIONS: usize = 256;
+const MAX_UDP_SESSIONS: usize = 1024;
+const MAX_TCP_SESSIONS: usize = 1024;
 const TCP_MAX_SEG_PAYLOAD: usize = 1340;
 
 const TCP_FLAG_FIN: u8 = 0x01;
@@ -93,10 +93,21 @@ pub struct UtunFingerprint {
     pub dns_port: u16,
     pub socks5_port: u16,
     pub block_quic: bool,
+    pub hotspot_iface: String,
+    pub hotspot_cidr: String,
 }
 
 impl UtunFingerprint {
     pub fn from_cfg(cfg: &CellularCurseConfig, uplink_iface: &str) -> Self {
+        let hs_if = if cfg.proxy.hotspot_interface.trim().is_empty() {
+            "bridge100".to_string()
+        } else {
+            cfg.proxy.hotspot_interface.trim().to_string()
+        };
+        let hs_cidr = darwin::interface_ipv4_cidr(&hs_if)
+            .map(|(gw, cidr)| format!("{gw}|{cidr}"))
+            .or_else(|| darwin::interface_ipv4_addr(&hs_if))
+            .unwrap_or_default();
         Self {
             enabled: cfg.utun.enabled && !cfg.safe_standby,
             tunnel_ip: cfg.utun.tunnel_ip.clone(),
@@ -110,6 +121,8 @@ impl UtunFingerprint {
             dns_port: cfg.dns.listen_port,
             socks5_port: cfg.proxy.socks5_port,
             block_quic: cfg.proxy.block_quic_udp443,
+            hotspot_iface: hs_if,
+            hotspot_cidr: hs_cidr,
         }
     }
 }
@@ -157,12 +170,17 @@ impl Drop for UtunHandle {
 
 struct TunnelResourceGuard {
     fd: i32,
+    bpf_fd: i32,
     ifname: String,
     routes_installed: bool,
 }
 
 impl Drop for TunnelResourceGuard {
     fn drop(&mut self) {
+        if self.bpf_fd >= 0 {
+            darwin::close_fd(self.bpf_fd);
+            self.bpf_fd = -1;
+        }
         if self.routes_installed {
             teardown_split_routes(&self.ifname);
         }
@@ -233,17 +251,33 @@ fn install_split_routes(
     let route = find_sys_bin("route")
         .ok_or_else(|| "لم يتم العثور على أداة route لتوجيه المسار الافتراضي عبر utun".to_string())?;
 
+    // Ensure IPv4 kernel forwarding is enabled so Hotspot clients on bridge100 route cleanly into utun
+    let _ = darwin::sysctl_set_i32("net.inet.ip.forwarding", 1);
+
     let hs_if = if hotspot_iface.trim().is_empty() {
         "bridge100"
     } else {
         hotspot_iface.trim()
     };
-    if let Some(gw) = darwin::interface_ipv4_addr(hs_if) {
+    if let Some((gw, cidr)) = darwin::interface_ipv4_cidr(hs_if) {
+        let _ = Command::new(&route)
+            .args(["-n", "delete", "-net", &cidr])
+            .output();
+        let _ = Command::new(&route)
+            .args(["-n", "add", "-net", &cidr, "-interface", hs_if])
+            .output();
+        let _ = Command::new(&route)
+            .args(["-n", "add", "-host", &gw, "-interface", hs_if])
+            .output();
+    } else if let Some(gw) = darwin::interface_ipv4_addr(hs_if) {
         let parts: Vec<&str> = gw.split('.').collect();
         if parts.len() == 4 {
-            let subnet = format!("{}.{}.{}.0/24", parts[0], parts[1], parts[2]);
+            let subnet = format!("{}.{}.{}.0/28", parts[0], parts[1], parts[2]);
             let _ = Command::new(&route)
                 .args(["-n", "add", "-net", &subnet, "-interface", hs_if])
+                .output();
+            let _ = Command::new(&route)
+                .args(["-n", "add", "-host", &gw, "-interface", hs_if])
                 .output();
         }
     }
@@ -332,16 +366,38 @@ pub fn start_utun_tunnel(
     let worker_socks5_port = cfg.proxy.socks5_port;
     let worker_block_quic = cfg.proxy.block_quic_udp443;
 
+    let hs_if_name = if cfg.proxy.hotspot_interface.trim().is_empty() {
+        "bridge100".to_string()
+    } else {
+        cfg.proxy.hotspot_interface.trim().to_string()
+    };
+    let hotspot_gw_ip: Option<Ipv4Addr> = darwin::interface_ipv4_cidr(&hs_if_name)
+        .map(|(gw, _)| gw)
+        .or_else(|| darwin::interface_ipv4_addr(&hs_if_name))
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+    let (bpf_fd, bpf_buflen) = if cfg.utun.intercept_dns && cfg.dns.enabled && hotspot_gw_ip.is_some() {
+        match darwin::open_bpf_iface(&hs_if_name) {
+            Ok((bfd, blen)) => (bfd, blen),
+            Err(_) => (-1, 0),
+        }
+    } else {
+        (-1, 0)
+    };
+
     let jh = std::thread::Builder::new()
         .name(format!("cc-utun-{ifname}"))
         .spawn(move || {
             let guard = TunnelResourceGuard {
                 fd,
+                bpf_fd,
                 ifname: worker_ifname,
                 routes_installed,
             };
             run_utun_loop(
                 guard.fd,
+                guard.bpf_fd,
+                bpf_buflen,
+                hotspot_gw_ip,
                 &worker_utun_cfg,
                 &worker_uplink,
                 worker_dns_enabled,
@@ -354,6 +410,9 @@ pub fn start_utun_tunnel(
             worker_metrics.active.store(false, Ordering::SeqCst);
         })
         .map_err(|e| {
+            if bpf_fd >= 0 {
+                darwin::close_fd(bpf_fd);
+            }
             if routes_installed {
                 teardown_split_routes(&ifname);
             }
@@ -388,6 +447,17 @@ struct UdpNatSession {
 
 struct PendingDnsQuery {
     socket: UdpSocket,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    created_at: Instant,
+}
+
+struct PendingBpfDnsQuery {
+    socket: UdpSocket,
+    client_mac: [u8; 6],
+    gw_mac: [u8; 6],
     client_ip: Ipv4Addr,
     client_port: u16,
     dst_ip: Ipv4Addr,
@@ -533,6 +603,9 @@ fn send_socks5_connect(sess: &mut TcpProxySession) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn run_utun_loop(
     fd: i32,
+    bpf_fd: i32,
+    bpf_buflen: usize,
+    hotspot_gw_ip: Option<Ipv4Addr>,
     utun_cfg: &UtunConfig,
     uplink_iface: &str,
     dns_enabled: bool,
@@ -543,19 +616,62 @@ fn run_utun_loop(
     stop_flag: &AtomicBool,
 ) {
     let mut rx_buf = vec![0u8; (utun_cfg.mtu as usize).max(1500) + 128];
+    let mut bpf_buf = if bpf_fd >= 0 {
+        vec![0u8; bpf_buflen.max(32768)]
+    } else {
+        Vec::new()
+    };
     let mut udp_rx_buf = vec![0u8; 4096];
     let mut tcp_rx_buf = vec![0u8; TCP_MAX_SEG_PAYLOAD];
     let mut udp_sessions: HashMap<FlowKey, UdpNatSession> = HashMap::new();
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
+    let mut pending_bpf_dns: Vec<PendingBpfDnsQuery> = Vec::new();
     let mut last_gc = Instant::now();
     let mut seq_seed: u32 = 0x1020_3040;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut did_work = false;
 
+        // 0. Drain Hotspot bridge100 local-gateway DNS (UDP/53 -> 172.20.10.1) via Darwin BPF
+        if bpf_fd >= 0 && utun_cfg.intercept_dns && dns_enabled {
+            if let Some(gw_ip) = hotspot_gw_ip {
+                for _ in 0..8 {
+                    match darwin::bpf_read(bpf_fd, &mut bpf_buf) {
+                        Ok(n) if n > 18 => {
+                            did_work = true;
+                            for hit in parse_bpf_dns_queries(&bpf_buf[..n], gw_ip) {
+                                if pending_bpf_dns.len() < 256 {
+                                    if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+                                        let _ = sock.set_nonblocking(true);
+                                        let target = SocketAddr::V4(SocketAddrV4::new(
+                                            Ipv4Addr::LOCALHOST,
+                                            dns_port,
+                                        ));
+                                        if sock.send_to(hit.payload, target).is_ok() {
+                                            pending_bpf_dns.push(PendingBpfDnsQuery {
+                                                socket: sock,
+                                                client_mac: hit.client_mac,
+                                                gw_mac: hit.gw_mac,
+                                                client_ip: hit.client_ip,
+                                                client_port: hit.client_port,
+                                                dst_ip: hit.dst_ip,
+                                                dst_port: hit.dst_port,
+                                                created_at: Instant::now(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+
         // 1. Drain inbound packets from Darwin utun fd
-        for _ in 0..48 {
+        for _ in 0..128 {
             match darwin::utun_read(fd, &mut rx_buf) {
                 Ok(n) if n > 4 => {
                     did_work = true;
@@ -1144,8 +1260,41 @@ fn run_utun_loop(
             last_gc = Instant::now();
         }
 
+        // 2c. Poll non-blocking Hotspot BPF DNS responses and inject back on bridge100
+        if bpf_fd >= 0 && !pending_bpf_dns.is_empty() {
+            let mut keep_bpf_dns = Vec::with_capacity(pending_bpf_dns.len());
+            for q in pending_bpf_dns {
+                match q.socket.recv_from(&mut udp_rx_buf) {
+                    Ok((n, _)) if n > 0 => {
+                        did_work = true;
+                        let resp_ip = build_ipv4_udp_packet(
+                            q.dst_ip,
+                            q.dst_port,
+                            q.client_ip,
+                            q.client_port,
+                            &udp_rx_buf[..n],
+                        );
+                        let eth_frame = build_eth_ipv4_frame(q.client_mac, q.gw_mac, &resp_ip);
+                        if darwin::bpf_write(bpf_fd, &eth_frame).is_ok() {
+                            metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(ref e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::Interrupted =>
+                    {
+                        if q.created_at.elapsed() < Duration::from_millis(950) {
+                            keep_bpf_dns.push(q);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pending_bpf_dns = keep_bpf_dns;
+        }
+
         if !did_work {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     metrics.udp_sessions.store(0, Ordering::Relaxed);
@@ -1384,6 +1533,87 @@ pub fn build_ipv4_tcp_packet(
     pkt
 }
 
+
+pub struct BpfDnsHit<'a> {
+    pub client_mac: [u8; 6],
+    pub gw_mac: [u8; 6],
+    pub client_ip: Ipv4Addr,
+    pub client_port: u16,
+    pub dst_ip: Ipv4Addr,
+    pub dst_port: u16,
+    pub payload: &'a [u8],
+}
+
+/// Parses Darwin `struct bpf_hdr` records and extracts IPv4 UDP/53 queries targeting `gateway_ip`.
+pub fn parse_bpf_dns_queries<'a>(buf: &'a [u8], gateway_ip: Ipv4Addr) -> Vec<BpfDnsHit<'a>> {
+    let mut hits = Vec::new();
+    let mut offset = 0usize;
+    while offset + 18 <= buf.len() {
+        let caplen = u32::from_ne_bytes([
+            buf[offset + 8],
+            buf[offset + 9],
+            buf[offset + 10],
+            buf[offset + 11],
+        ]) as usize;
+        let hdrlen = u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]) as usize;
+        if hdrlen < 18 || offset + hdrlen + caplen > buf.len() {
+            break;
+        }
+        let frame = &buf[offset + hdrlen..offset + hdrlen + caplen];
+        if frame.len() >= 14 + 20 + 8 && frame[12] == 0x08 && frame[13] == 0x00 {
+            let ip = &frame[14..];
+            let version = ip[0] >> 4;
+            let ihl = ((ip[0] & 0x0f) as usize) * 4;
+            if version == 4 && ihl >= 20 && ip.len() >= ihl + 8 && ip[9] == IP_PROTO_UDP {
+                let total_len = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
+                if total_len >= ihl + 8 {
+                    let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+                    let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+                    let udp = &ip[ihl..total_len];
+                    let src_port = u16::from_be_bytes([udp[0], udp[1]]);
+                    let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+                    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+                    if dst_ip == gateway_ip
+                        && src_ip != gateway_ip
+                        && dst_port == 53
+                        && udp_len >= 12 + 8
+                        && udp_len <= udp.len()
+                    {
+                        let mut gw_mac = [0u8; 6];
+                        let mut client_mac = [0u8; 6];
+                        gw_mac.copy_from_slice(&frame[0..6]);
+                        client_mac.copy_from_slice(&frame[6..12]);
+                        hits.push(BpfDnsHit {
+                            client_mac,
+                            gw_mac,
+                            client_ip: src_ip,
+                            client_port: src_port,
+                            dst_ip,
+                            dst_port,
+                            payload: &udp[8..udp_len],
+                        });
+                    }
+                }
+            }
+        }
+        let advance = (hdrlen + caplen + 3) & !3;
+        if advance == 0 {
+            break;
+        }
+        offset += advance;
+    }
+    hits
+}
+
+pub fn build_eth_ipv4_frame(dst_mac: [u8; 6], src_mac: [u8; 6], ipv4_pkt: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(14 + ipv4_pkt.len());
+    frame.extend_from_slice(&dst_mac);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&[0x08, 0x00]);
+    frame.extend_from_slice(ipv4_pkt);
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1462,5 +1692,35 @@ mod tests {
         assert_eq!(calc_tcp_window(&sess), 2144);
         sess.to_upstream = vec![0u8; 300_000];
         assert_eq!(calc_tcp_window(&sess), 0);
+    }
+
+    #[test]
+    fn bpf_dns_query_parser_and_eth_builder_work() {
+        let dns_payload = [0x12u8, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 3, b'a', b'p', b'i', 0];
+        let ipv4 = build_ipv4_udp_packet(
+            Ipv4Addr::new(172, 20, 10, 2),
+            55123,
+            Ipv4Addr::new(172, 20, 10, 1),
+            53,
+            &dns_payload,
+        );
+        let client_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02];
+        let gw_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
+        let eth = build_eth_ipv4_frame(gw_mac, client_mac, &ipv4);
+
+        let mut bpf_rec = vec![0u8; 20];
+        let caplen = eth.len() as u32;
+        bpf_rec[8..12].copy_from_slice(&caplen.to_ne_bytes());
+        bpf_rec[12..16].copy_from_slice(&caplen.to_ne_bytes());
+        bpf_rec[16..18].copy_from_slice(&(20u16).to_ne_bytes());
+        bpf_rec.extend_from_slice(&eth);
+
+        let hits = parse_bpf_dns_queries(&bpf_rec, Ipv4Addr::new(172, 20, 10, 1));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].client_ip, Ipv4Addr::new(172, 20, 10, 2));
+        assert_eq!(hits[0].client_port, 55123);
+        assert_eq!(hits[0].client_mac, client_mac);
+        assert_eq!(hits[0].gw_mac, gw_mac);
+        assert_eq!(hits[0].payload, &dns_payload);
     }
 }

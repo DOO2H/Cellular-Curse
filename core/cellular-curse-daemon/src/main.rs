@@ -245,12 +245,15 @@ async fn main() {
                 rt.uplink_nd6_disabled,
                 rt.hotspot_nd6_disabled,
             );
+            let pf_optional = !res.applied && res.pfctl_path.is_empty() && cfg.utun.enabled;
             st.push_log(
-                if res.applied { "info" } else { "error" },
+                if res.applied || pf_optional { "info" } else { "warn" },
                 "pf",
                 "pf/anchor",
                 if res.applied {
                     "تم تطبيق قواعد PF بنجاح"
+                } else if pf_optional {
+                    "يعمل المحرك بنفق utun الخالص (بدون الحاجة لـ pfctl)"
                 } else {
                     "تعذر تطبيق قواعد PF بالكامل"
                 },
@@ -309,29 +312,72 @@ async fn main() {
         });
     }
 
-    // Periodic Darwin network capability & NAT64 refresh (handles Wi-Fi <-> Cellular transitions)
+    // Periodic Darwin network capability, NAT64 & Hotspot (bridge100) Watchdog (8s interval)
     {
         let ctx_caps = Arc::clone(&ctx);
         tokio::spawn(async move {
+            let mut prev_bridge_cidr = darwin::interface_ipv4_cidr("bridge100")
+                .map(|(gw, cidr)| format!("{gw}|{cidr}"))
+                .unwrap_or_default();
             loop {
-                sleep(Duration::from_secs(20)).await;
+                sleep(Duration::from_secs(8)).await;
                 let fresh = tokio::task::spawn_blocking(darwin::probe_capabilities)
                     .await
                     .ok();
                 if let Some(new_caps) = fresh {
-                    let (prev_nat64, prev_uplink) = {
+                    let (prev_nat64, prev_uplink, prev_bridge) = {
                         let c = ctx_caps.caps.read().await;
-                        (c.nat64_v6_found && !c.nat64_v4_found, c.detected_uplink.clone())
+                        (
+                            c.nat64_v6_found && !c.nat64_v4_found,
+                            c.detected_uplink.clone(),
+                            c.has_bridge100,
+                        )
                     };
+                    let cfg_now = ctx_caps.config.read().await.clone();
+                    let hs_if = if cfg_now.proxy.hotspot_interface.trim().is_empty() {
+                        "bridge100".to_string()
+                    } else {
+                        cfg_now.proxy.hotspot_interface.trim().to_string()
+                    };
+                    let cur_bridge_cidr = darwin::interface_ipv4_cidr(&hs_if)
+                        .map(|(gw, cidr)| format!("{gw}|{cidr}"))
+                        .unwrap_or_default();
+
                     let new_nat64 = new_caps.nat64_v6_found && !new_caps.nat64_v4_found;
                     let uplink_changed = new_caps.detected_uplink != prev_uplink;
+                    let bridge_changed = new_caps.has_bridge100 != prev_bridge
+                        || cur_bridge_cidr != prev_bridge_cidr;
+                    prev_bridge_cidr = cur_bridge_cidr.clone();
                     *ctx_caps.caps.write().await = new_caps.clone();
 
-                    // Re-apply ND6 safety guard when NAT64 appears or uplink switches so iPhone never stays offline
-                    if (new_nat64 && !prev_nat64) || uplink_changed {
-                        let cfg_now = ctx_caps.config.read().await.clone();
-                        let _ = apply_darwin_runtime_state(&cfg_now, &new_caps);
-                        if uplink_changed && cfg_now.utun.enabled && !cfg_now.safe_standby {
+                    // Re-apply ND6 safety guard & utun/BPF Hotspot bridge on network or bridge100 changes
+                    if (new_nat64 && !prev_nat64) || uplink_changed || bridge_changed {
+                        let rt = apply_darwin_runtime_state(&cfg_now, &new_caps);
+                        if bridge_changed {
+                            let mut st = ctx_caps.state.write().await;
+                            let detail = if new_caps.has_bridge100 {
+                                format!(
+                                    "واجهة {} نشطة ({}) — {}",
+                                    hs_if,
+                                    if cur_bridge_cidr.is_empty() { "جارٍ التهيئة" } else { &cur_bridge_cidr },
+                                    rt.note
+                                )
+                            } else {
+                                format!("توقفت نقطة الاتصال ({hs_if}) — تم تحديث حالة المسارات بأمان.")
+                            };
+                            st.push_log(
+                                "info",
+                                "hotspot",
+                                &hs_if,
+                                if new_caps.has_bridge100 {
+                                    "اكتشاف تفعيل نقطة الاتصال (Hotspot Watchdog)"
+                                } else {
+                                    "تغير حالة نقطة الاتصال (Hotspot Watchdog)"
+                                },
+                                detail,
+                            );
+                        }
+                        if (uplink_changed || bridge_changed) && cfg_now.utun.enabled && !cfg_now.safe_standby {
                             reconcile_utun(&ctx_caps, &cfg_now, &new_caps).await;
                         }
                     }

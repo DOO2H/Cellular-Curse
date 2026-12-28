@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <net/bpf.h>
 #include <sys/sysctl.h>
 #else
 /* Host syntax-check shim when compiling outside Darwin */
@@ -1327,4 +1328,154 @@ int32_t np_tcp_connect_bound_v4(
         *err_out = 0;
     }
     return (int32_t)fd;
+}
+
+/* Exact IPv4 address + CIDR subnet (e.g. 172.20.10.1 & 172.20.10.0/28) via getifaddrs netmask */
+int32_t np_interface_ipv4_cidr(
+    const char *ifname,
+    char *ip_out,
+    size_t ip_len,
+    char *cidr_out,
+    size_t cidr_len
+) {
+    if (ifname == NULL || ifname[0] == '\0' || ip_out == NULL || ip_len < 16 || cidr_out == NULL || cidr_len < 20) {
+        return 0;
+    }
+    ip_out[0] = '\0';
+    cidr_out[0] = '\0';
+
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || ifap == NULL) {
+        return 0;
+    }
+
+    int found = 0;
+    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_name == NULL || ifa->ifa_addr == NULL) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (strcmp(ifa->ifa_name, ifname) != 0) continue;
+
+        struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+        uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+        uint32_t mask_h = 0xFFFFFF00u;
+        if (ifa->ifa_netmask != NULL && ifa->ifa_netmask->sa_family == AF_INET) {
+            struct sockaddr_in *msin = (struct sockaddr_in *)ifa->ifa_netmask;
+            mask_h = ntohl(msin->sin_addr.s_addr);
+        }
+
+        int prefix = 0;
+        uint32_t m = mask_h;
+        while (m != 0) {
+            prefix += (int)(m & 1u);
+            m >>= 1;
+        }
+        if (prefix < 1 || prefix > 32) {
+            prefix = 24;
+            mask_h = 0xFFFFFF00u;
+        }
+
+        struct in_addr net_addr;
+        net_addr.s_addr = htonl(ip_h & mask_h);
+
+        char ip_buf[INET_ADDRSTRLEN];
+        char net_buf[INET_ADDRSTRLEN];
+        memset(ip_buf, 0, sizeof(ip_buf));
+        memset(net_buf, 0, sizeof(net_buf));
+        if (inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf)) != NULL &&
+            inet_ntop(AF_INET, &net_addr, net_buf, sizeof(net_buf)) != NULL) {
+            snprintf(ip_out, ip_len, "%s", ip_buf);
+            snprintf(cidr_out, cidr_len, "%s/%d", net_buf, prefix);
+            found = 1;
+            break;
+        }
+    }
+
+    freeifaddrs(ifap);
+    return found;
+}
+
+/* Open Darwin /dev/bpf* attached to an interface (e.g. bridge100) for L2 Hotspot DNS interception */
+int32_t np_open_bpf_iface(const char *ifname, int32_t *buflen_out, int32_t *err_out) {
+    if (buflen_out != NULL) *buflen_out = 0;
+    if (err_out != NULL) *err_out = 0;
+#ifdef __APPLE__
+    if (ifname == NULL || ifname[0] == '\0') {
+        if (err_out != NULL) *err_out = EINVAL;
+        return -1;
+    }
+
+    int fd = -1;
+    char devpath[32];
+    for (int i = 0; i < 32; i++) {
+        snprintf(devpath, sizeof(devpath), "/dev/bpf%d", i);
+        fd = open(devpath, O_RDWR | O_NONBLOCK);
+        if (fd >= 0) break;
+        if (errno != EBUSY) {
+            if (err_out != NULL) *err_out = errno;
+        }
+    }
+    if (fd < 0) {
+        if (err_out != NULL && *err_out == 0) *err_out = EBUSY;
+        return -1;
+    }
+
+    unsigned int req_blen = 65536u;
+    (void)ioctl(fd, BIOCSBLEN, &req_blen);
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name) - 1);
+    if (ioctl(fd, BIOCSETIF, &ifr) < 0) {
+        if (err_out != NULL) *err_out = errno;
+        close(fd);
+        return -1;
+    }
+
+    unsigned int one = 1u;
+    unsigned int zero = 0u;
+    (void)ioctl(fd, BIOCIMMEDIATE, &one);
+    (void)ioctl(fd, BIOCSHDRCMPLT, &one);
+    (void)ioctl(fd, BIOCSSEESENT, &zero);
+
+    unsigned int actual_blen = 0u;
+    if (ioctl(fd, BIOCGBLEN, &actual_blen) < 0 || actual_blen == 0u) {
+        actual_blen = 32768u;
+    }
+    if (buflen_out != NULL) {
+        *buflen_out = (int32_t)actual_blen;
+    }
+    return fd;
+#else
+    (void)ifname;
+    if (err_out != NULL) *err_out = ENOSYS;
+    return -1;
+#endif
+}
+
+int32_t np_bpf_read(int32_t fd, uint8_t *buf, size_t len, int32_t *err_out) {
+    if (err_out != NULL) *err_out = 0;
+    if (fd < 0 || buf == NULL || len == 0) {
+        if (err_out != NULL) *err_out = EINVAL;
+        return -1;
+    }
+    ssize_t n = read(fd, buf, len);
+    if (n < 0) {
+        if (err_out != NULL) *err_out = errno;
+        return -1;
+    }
+    return (int32_t)n;
+}
+
+int32_t np_bpf_write(int32_t fd, const uint8_t *buf, size_t len, int32_t *err_out) {
+    if (err_out != NULL) *err_out = 0;
+    if (fd < 0 || buf == NULL || len == 0) {
+        if (err_out != NULL) *err_out = EINVAL;
+        return -1;
+    }
+    ssize_t n = write(fd, buf, len);
+    if (n < 0) {
+        if (err_out != NULL) *err_out = errno;
+        return -1;
+    }
+    return (int32_t)n;
 }

@@ -37,16 +37,21 @@ pub fn find_pfctl() -> Option<String> {
     None
 }
 
-/// Derives hotspot gateway IP and /24 subnet dynamically from `hotspot_if` with fallback to `172.20.10.1`.
+/// Derives hotspot gateway IP and exact CIDR subnet dynamically from `hotspot_if` (e.g. `172.20.10.0/28` on iOS).
 pub fn resolve_hotspot_gateway(hotspot_if: &str) -> (String, String) {
+    if let Some((gw, cidr)) = darwin::interface_ipv4_cidr(hotspot_if) {
+        if gw.split('.').count() == 4 && cidr.contains('/') {
+            return (gw, cidr);
+        }
+    }
     let gw = darwin::interface_ipv4_addr(hotspot_if)
         .filter(|ip| ip.split('.').count() == 4)
         .unwrap_or_else(|| "172.20.10.1".to_string());
     let parts: Vec<&str> = gw.split('.').collect();
     let subnet = if parts.len() == 4 {
-        format!("{}.{}.{}.0/24", parts[0], parts[1], parts[2])
+        format!("{}.{}.{}.0/28", parts[0], parts[1], parts[2])
     } else {
-        "172.20.10.0/24".to_string()
+        "172.20.10.0/28".to_string()
     };
     (gw, subnet)
 }
@@ -229,7 +234,7 @@ pub fn apply_pf_anchor(
             pfctl_path: String::new(),
             active_anchor: String::new(),
             rules_generated: rules,
-            message: "pfctl غير موجود في هذا النظام؛ تم تطبيق sysctl ويعمل المحرك بوضع البروكسي الصريح (HTTP/SOCKS5) وND6.".to_string(),
+            message: "وضع النفق الخالص (Pure Rust utun + BPF + ND6 + sysctl) نشط بدون الحاجة إلى pfctl.".to_string(),
         };
     };
 

@@ -108,7 +108,7 @@ async fn main() {
             println!("{}", serde_json::to_string_pretty(&caps).unwrap_or_default());
         }
         _ => {
-            println!("Cellular Curse CLI (cellular-curse-ctl v2.5.0)");
+            println!("Cellular Curse CLI (cellular-curse-ctl v2.6.0)");
             println!("  cellular-curse-ctl status            Show daemon JSON status");
             println!("  cellular-curse-ctl ipv6-status       Show real IPv6 lockdown diagnostics");
             println!("  cellular-curse-ctl preset <name>     Apply preset: balanced | stealth_antidpi | ipv4_lockdown | low_latency_gaming | hotspot_shield");
