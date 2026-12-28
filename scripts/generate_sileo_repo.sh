@@ -51,14 +51,12 @@ EOF
         echo "MD5Sum:"
         for f in Packages Packages.gz Packages.bz2; do
             sz="$(wc -c < "$f" | tr -d ' ')"
-            printf " %s %s %s
-" "$(calc_md5 "$f")" "$sz" "$f"
+            printf " %s %s %s\n" "$(calc_md5 "$f")" "$sz" "$f"
         done
         echo "SHA256:"
         for f in Packages Packages.gz Packages.bz2; do
             sz="$(wc -c < "$f" | tr -d ' ')"
-            printf " %s %s %s
-" "$(calc_sha256 "$f")" "$sz" "$f"
+            printf " %s %s %s\n" "$(calc_sha256 "$f")" "$sz" "$f"
         done
     } >> Release
 )
