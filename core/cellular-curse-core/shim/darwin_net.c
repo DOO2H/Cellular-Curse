@@ -17,8 +17,32 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#if defined(__has_include)
+#if __has_include(<net/bpf.h>)
 #include <net/bpf.h>
+#endif
+#endif
 #include <sys/sysctl.h>
+
+/* XNU bsd/net/bpf.h ioctl definitions (omitted from iPhoneOS SDK headers) */
+#ifndef BIOCGBLEN
+#define BIOCGBLEN     _IOR('B', 102, unsigned int)
+#endif
+#ifndef BIOCSBLEN
+#define BIOCSBLEN     _IOWR('B', 102, unsigned int)
+#endif
+#ifndef BIOCSETIF
+#define BIOCSETIF     _IOW('B', 108, struct ifreq)
+#endif
+#ifndef BIOCIMMEDIATE
+#define BIOCIMMEDIATE _IOW('B', 112, unsigned int)
+#endif
+#ifndef BIOCSHDRCMPLT
+#define BIOCSHDRCMPLT _IOW('B', 117, unsigned int)
+#endif
+#ifndef BIOCSSEESENT
+#define BIOCSSEESENT  _IOW('B', 119, unsigned int)
+#endif
 #else
 /* Host syntax-check shim when compiling outside Darwin */
 static int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
