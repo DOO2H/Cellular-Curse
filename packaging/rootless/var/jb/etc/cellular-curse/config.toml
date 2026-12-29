@@ -5,6 +5,8 @@ bypass_domains = ["push.apple.com", "init.push.apple.com", "captive.apple.com"]
 [proxy]
 strict_proxy_enabled = false
 system_proxy_enabled = true
+hotspot_sni_proxy_enabled = true
+hotspot_sni_domains = []
 transparent_port = 10800
 http_proxy_port = 10808
 socks5_port = 10809

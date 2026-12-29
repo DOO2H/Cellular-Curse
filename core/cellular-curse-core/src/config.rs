@@ -131,11 +131,19 @@ impl DevicePolicy {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyConfig {
     pub strict_proxy_enabled: bool,
     pub system_proxy_enabled: bool,
+    #[serde(default = "default_true")]
+    pub hotspot_sni_proxy_enabled: bool,
+    #[serde(default)]
+    pub hotspot_sni_domains: Vec<String>,
     pub transparent_port: u16,
     pub http_proxy_port: u16,
     pub socks5_port: u16,
@@ -151,6 +159,8 @@ impl Default for ProxyConfig {
         Self {
             strict_proxy_enabled: false,
             system_proxy_enabled: true,
+            hotspot_sni_proxy_enabled: true,
+            hotspot_sni_domains: Vec::new(),
             transparent_port: 10800,
             http_proxy_port: 10808,
             socks5_port: 10809,

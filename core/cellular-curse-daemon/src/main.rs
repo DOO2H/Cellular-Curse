@@ -576,6 +576,56 @@ async fn main() {
         });
     }
 
+    // Hotspot Transparent SNI Proxy listeners on ports 443 and 80 (no pfctl / no manual client proxy needed)
+    {
+        let ctx_sni_boot = Arc::clone(&ctx);
+        let mut sni_443_ok = false;
+        let mut sni_80_ok = false;
+        for (port, ok_flag) in [(443u16, &mut sni_443_ok), (80u16, &mut sni_80_ok)] {
+            let bind_str = format!("0.0.0.0:{port}");
+            match TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(listener) => {
+                    *ok_flag = true;
+                    let c_accept = Arc::clone(&ctx_sni_boot);
+                    tokio::spawn(async move {
+                        loop {
+                            if let Ok((stream, peer)) = listener.accept().await {
+                                let c = Arc::clone(&c_accept);
+                                tokio::spawn(async move {
+                                    c.state.write().await.inc_gateway_conns("transparent");
+                                    if let Err(e) = handle_transparent_client(c.clone(), stream, peer).await {
+                                        if !is_already_logged_conn_err(&e) {
+                                            c.state.write().await.push_log(
+                                                "warn",
+                                                "connection",
+                                                &format!("hotspot-sni:{port}"),
+                                                format!("تعذر تمرير اتصال Hotspot SNI من {}", peer.ip()),
+                                                e,
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    ctx_sni_boot.state.write().await.push_log(
+                        "warn",
+                        "hotspot",
+                        &format!("hotspot-sni:{port}"),
+                        format!("تعذر فتح منفذ SNI الشفاف {port}"),
+                        format!("السبب ({bind_str}): {e} — يستمر التصفح عبر Smart DNS بدون انقطاع"),
+                    );
+                }
+            }
+        }
+        utun::HOTSPOT_SNI_PORTS_READY.store(
+            sni_443_ok && sni_80_ok,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
     // Explicit HTTP / HTTPS CONNECT proxy listener
     {
         let ctx_h = Arc::clone(&ctx);
@@ -1255,8 +1305,6 @@ async fn connect_upstream_configured(
         false
     } else if nat64_detected && !cfg.ipv6.force_block_ipv6_override {
         false
-    } else if is_client_flow {
-        cfg.effective_block_clients_ipv6()
     } else {
         cfg.effective_block_iphone_ipv6(nat64_detected)
     };
@@ -1322,15 +1370,29 @@ async fn connect_upstream_configured(
         return Err(format!("no addresses resolved for {clean_host}"));
     }
 
-    // استبعاد عناوين الحظر الصفرية (0.0.0.0 / ::) ومنع الحلقات الذاتية على منافذ البروكسي
+    // استبعاد عناوين الحظر الصفرية (0.0.0.0 / ::) وبوابة نقطة الاتصال ومنع الحلقات الذاتية
+    let hotspot_gw_ip: Option<IpAddr> = darwin::interface_ipv4_addr(&cfg.proxy.hotspot_interface)
+        .and_then(|s| s.parse::<IpAddr>().ok());
     addrs.retain(|a| {
         if a.ip().is_unspecified() {
+            return false;
+        }
+        if Some(a.ip()) == hotspot_gw_ip
+            && (a.port() == 80
+                || a.port() == 443
+                || a.port() == cfg.ui.api_port
+                || a.port() == cfg.proxy.http_proxy_port
+                || a.port() == cfg.proxy.socks5_port
+                || a.port() == cfg.proxy.transparent_port)
+        {
             return false;
         }
         if a.ip().is_loopback()
             && (a.port() == cfg.proxy.http_proxy_port
                 || a.port() == cfg.proxy.socks5_port
-                || a.port() == cfg.proxy.transparent_port)
+                || a.port() == cfg.proxy.transparent_port
+                || a.port() == 80
+                || a.port() == 443)
         {
             return false;
         }
@@ -2117,13 +2179,17 @@ async fn handle_transparent_client(
     let http_host = parse_http_host(&peek_buf);
 
     let target_host = sni.or(http_host).unwrap_or_default();
-    let (target_ip, target_port) = match orig_dst {
+    let effective_orig = orig_dst.filter(|addr| addr.ip() != local_addr.ip());
+    let (target_ip, target_port) = match effective_orig {
         Some(addr) => (addr.ip().to_string(), addr.port()),
         None => {
             if target_host.is_empty() {
-                return Err("unable to resolve original destination".to_string());
+                return Err("unable to resolve original destination (no SNI/Host)".to_string());
             }
-            let port = if peek_buf[0] == 0x16 { 443 } else { 80 };
+            let port = match local_addr.port() {
+                80 | 443 => local_addr.port(),
+                _ => if peek_buf[0] == 0x16 { 443 } else { 80 },
+            };
             (String::new(), port)
         }
     };

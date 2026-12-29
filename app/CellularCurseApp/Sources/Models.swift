@@ -399,6 +399,8 @@ struct HostRule: Codable, Identifiable, Equatable {
 struct ProxyConfig: Codable, Equatable {
     var strict_proxy_enabled: Bool
     var system_proxy_enabled: Bool
+    var hotspot_sni_proxy_enabled: Bool
+    var hotspot_sni_domains: [String]
     var transparent_port: UInt16
     var http_proxy_port: UInt16
     var socks5_port: UInt16
@@ -412,6 +414,8 @@ struct ProxyConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         strict_proxy_enabled = try c.decodeIfPresent(Bool.self, forKey: .strict_proxy_enabled) ?? false
         system_proxy_enabled = try c.decodeIfPresent(Bool.self, forKey: .system_proxy_enabled) ?? false
+        hotspot_sni_proxy_enabled = try c.decodeIfPresent(Bool.self, forKey: .hotspot_sni_proxy_enabled) ?? true
+        hotspot_sni_domains = try c.decodeIfPresent([String].self, forKey: .hotspot_sni_domains) ?? []
         transparent_port = try c.decodeIfPresent(UInt16.self, forKey: .transparent_port) ?? 10800
         http_proxy_port = try c.decodeIfPresent(UInt16.self, forKey: .http_proxy_port) ?? 10808
         socks5_port = try c.decodeIfPresent(UInt16.self, forKey: .socks5_port) ?? 10809

@@ -185,7 +185,7 @@ pub fn build_nxdomain_response(query: &[u8]) -> Vec<u8> {
     resp
 }
 
-fn build_a_record_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
+pub fn build_a_record_response_ttl(query: &[u8], ip: Ipv4Addr, ttl_secs: u32) -> Option<Vec<u8>> {
     let q_end = find_question_end(query)?;
     let mut resp = Vec::with_capacity(q_end + 16);
     resp.extend_from_slice(&query[..q_end]);
@@ -196,15 +196,20 @@ fn build_a_record_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
     resp[6] = 0;
     resp[7] = 1;
     resp[8..12].fill(0);
+    let ttl_b = ttl_secs.to_be_bytes();
     resp.extend_from_slice(&[
         0xC0, 0x0C, // Name pointer to offset 12
         0x00, 0x01, // Type A
         0x00, 0x01, // Class IN
-        0x00, 0x00, 0x00, 0x3C, // TTL 60s
+        ttl_b[0], ttl_b[1], ttl_b[2], ttl_b[3],
         0x00, 0x04, // RDLENGTH 4
     ]);
     resp.extend_from_slice(&ip.octets());
     Some(resp)
+}
+
+fn build_a_record_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
+    build_a_record_response_ttl(query, ip, 60)
 }
 
 pub fn is_hardcoded_doh_domain(qname: &str) -> bool {

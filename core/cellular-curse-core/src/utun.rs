@@ -31,6 +31,48 @@ const TCP_FLAG_RST: u8 = 0x04;
 const TCP_FLAG_PSH: u8 = 0x08;
 const TCP_FLAG_ACK: u8 = 0x10;
 
+pub static HOTSPOT_SNI_PORTS_READY: AtomicBool = AtomicBool::new(false);
+
+fn should_redirect_hotspot_sni(
+    qname: &str,
+    bypass_domains: &[String],
+    allow_domains: &[String],
+) -> bool {
+    let h = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || !h.contains('.') || h.ends_with(".local") || h.ends_with(".arpa") {
+        return false;
+    }
+    const ALWAYS_DIRECT: &[&str] = &[
+        "push.apple.com",
+        "captive.apple.com",
+        "connectivitycheck.gstatic.com",
+        "msftconnecttest.com",
+        "time.apple.com",
+        "time.android.com",
+        "pool.ntp.org",
+    ];
+    if ALWAYS_DIRECT
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+    {
+        return false;
+    }
+    if bypass_domains.iter().any(|d| {
+        let dl = d.to_ascii_lowercase();
+        h == dl || h.ends_with(&format!(".{dl}"))
+    }) {
+        return false;
+    }
+    if allow_domains.is_empty() {
+        true
+    } else {
+        allow_domains.iter().any(|d| {
+            let dl = d.to_ascii_lowercase();
+            h == dl || h.ends_with(&format!(".{dl}"))
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct UtunMetrics {
     pub active: AtomicBool,
@@ -95,6 +137,9 @@ pub struct UtunFingerprint {
     pub block_quic: bool,
     pub hotspot_iface: String,
     pub hotspot_cidr: String,
+    pub hotspot_sni_proxy_enabled: bool,
+    pub hotspot_sni_domains: Vec<String>,
+    pub bypass_domains: Vec<String>,
 }
 
 impl UtunFingerprint {
@@ -123,6 +168,9 @@ impl UtunFingerprint {
             block_quic: cfg.proxy.block_quic_udp443,
             hotspot_iface: hs_if,
             hotspot_cidr: hs_cidr,
+            hotspot_sni_proxy_enabled: cfg.proxy.hotspot_sni_proxy_enabled,
+            hotspot_sni_domains: cfg.proxy.hotspot_sni_domains.clone(),
+            bypass_domains: cfg.bypass_domains.clone(),
         }
     }
 }
@@ -365,6 +413,9 @@ pub fn start_utun_tunnel(
     let worker_dns_port = cfg.dns.listen_port;
     let worker_socks5_port = cfg.proxy.socks5_port;
     let worker_block_quic = cfg.proxy.block_quic_udp443;
+    let worker_hotspot_sni_enabled = cfg.proxy.hotspot_sni_proxy_enabled;
+    let worker_hotspot_sni_domains = cfg.proxy.hotspot_sni_domains.clone();
+    let worker_bypass_domains = cfg.bypass_domains.clone();
 
     let hs_if_name = if cfg.proxy.hotspot_interface.trim().is_empty() {
         "bridge100".to_string()
@@ -404,6 +455,9 @@ pub fn start_utun_tunnel(
                 worker_dns_port,
                 worker_socks5_port,
                 worker_block_quic,
+                worker_hotspot_sni_enabled,
+                &worker_hotspot_sni_domains,
+                &worker_bypass_domains,
                 &worker_metrics,
                 &worker_stop,
             );
@@ -612,6 +666,9 @@ fn run_utun_loop(
     dns_port: u16,
     socks5_port: u16,
     block_quic: bool,
+    hotspot_sni_enabled: bool,
+    hotspot_sni_domains: &[String],
+    bypass_domains: &[String],
     metrics: &UtunMetrics,
     stop_flag: &AtomicBool,
 ) {
@@ -641,6 +698,31 @@ fn run_utun_loop(
                         Ok(n) if n > 18 => {
                             did_work = true;
                             for hit in parse_bpf_dns_queries(&bpf_buf[..n], gw_ip) {
+                                if hotspot_sni_enabled && HOTSPOT_SNI_PORTS_READY.load(Ordering::Relaxed) {
+                                    if let Some(q) = crate::dns::parse_dns_question(hit.payload) {
+                                        if should_redirect_hotspot_sni(&q.qname, bypass_domains, hotspot_sni_domains) {
+                                            let synth_dns = match q.qtype {
+                                                1 => crate::dns::build_a_record_response_ttl(hit.payload, gw_ip, 15),
+                                                28 | 65 => Some(crate::dns::build_empty_noerror_response(hit.payload)),
+                                                _ => None,
+                                            };
+                                            if let Some(dns_reply) = synth_dns {
+                                                let resp_ip = build_ipv4_udp_packet(
+                                                    hit.dst_ip,
+                                                    hit.dst_port,
+                                                    hit.client_ip,
+                                                    hit.client_port,
+                                                    &dns_reply,
+                                                );
+                                                let eth = build_eth_ipv4_frame(hit.client_mac, hit.gw_mac, &resp_ip);
+                                                if darwin::bpf_write(bpf_fd, &eth).is_ok() {
+                                                    metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if pending_bpf_dns.len() < 256 {
                                     if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
                                         let _ = sock.set_nonblocking(true);
