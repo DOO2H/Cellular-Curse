@@ -198,20 +198,64 @@ pub fn plan_antidpi_segments(data: &[u8], cfg: &AntiDpiConfig) -> Vec<Vec<u8>> {
             AntiDpiMode::TlsRecordSplit => split_tls_record_payload(data, sni_mid_payload)
                 .unwrap_or_else(|| vec![data.to_vec()]),
             AntiDpiMode::TlsMultiSplit => {
+                let mut prng = crate::obfuscation::FastPrng::from_time();
+                let sni_start_payload = sni.hostname_offset.saturating_sub(5);
+                let sni_end_payload = sni_start_payload
+                    .saturating_add(sni.hostname_len.saturating_sub(1).max(1));
+                let jitter_target = if sni.hostname_len >= 4 {
+                    let lo = sni_start_payload.saturating_add(1);
+                    let hi = sni_end_payload.saturating_sub(1).max(lo);
+                    prng.gen_range(lo, hi)
+                } else {
+                    sni_mid_payload
+                };
                 let p1 = cfg.split_pos.max(1);
-                let p2 = sni_mid_payload.saturating_sub(p1).max(1);
+                let p2 = jitter_target.saturating_sub(p1).max(1);
                 split_tls_record_multi(data, &[p1, p2, 2]).unwrap_or_else(|| vec![data.to_vec()])
             }
             AntiDpiMode::Aggressive => {
+                let mut prng = crate::obfuscation::FastPrng::from_time();
+                let sni_start_payload = sni.hostname_offset.saturating_sub(5);
+                let sni_end_payload = sni_start_payload
+                    .saturating_add(sni.hostname_len.saturating_sub(1).max(1));
+                let jitter_target = if sni.hostname_len >= 4 {
+                    let lo = sni_start_payload.saturating_add(1);
+                    let hi = sni_end_payload.saturating_sub(1).max(lo);
+                    prng.gen_range(lo, hi)
+                } else {
+                    sni_mid_payload
+                };
                 let p1 = cfg.split_pos.max(1);
-                let p2 = sni_mid_payload.saturating_sub(p1).max(1);
+                let p2 = jitter_target.saturating_sub(p1).max(1);
                 split_tls_record_multi(data, &[p1, 2, p2, 1, 2])
                     .unwrap_or_else(|| vec![data.to_vec()])
             }
         }
     } else if cfg.http_host_split && parse_http_host(data).is_some() {
-        if let Some(pos) = find_subslice_ascii_nocase(data, b"host:") {
-            let cut = (pos + 2).min(data.len().saturating_sub(1)).max(1);
+        if let Some(hdr_pos) = find_subslice_ascii_nocase(data, b"host:") {
+            let val_start = hdr_pos + 5;
+            let line_end = data[val_start..]
+                .iter()
+                .position(|&b| b == b'\r' || b == b'\n')
+                .map(|rel| val_start + rel)
+                .unwrap_or(data.len());
+            let trimmed_start = data[val_start..line_end]
+                .iter()
+                .position(|&b| b != b' ' && b != b'\t')
+                .map(|rel| val_start + rel)
+                .unwrap_or(val_start);
+            let domain_end = data[trimmed_start..line_end]
+                .iter()
+                .position(|&b| b == b':')
+                .map(|rel| trimmed_start + rel)
+                .unwrap_or(line_end);
+            let domain_len = domain_end.saturating_sub(trimmed_start);
+            let cut = if domain_len >= 4 {
+                trimmed_start + (domain_len / 2)
+            } else {
+                (hdr_pos + 2).min(data.len().saturating_sub(1))
+            }
+            .clamp(1, data.len().saturating_sub(1));
             return vec![data[..cut].to_vec(), data[cut..].to_vec()];
         }
         vec![data.to_vec()]
@@ -373,5 +417,23 @@ mod tests {
             reassembled.extend_from_slice(&s[5..]);
         }
         assert_eq!(reassembled, &hello[5..]);
+    }
+
+    #[test]
+    fn http_host_split_cuts_inside_domain_name() {
+        let req = b"GET / HTTP/1.1\r\nHost: blocked-example.com:80\r\nConnection: close\r\n\r\n";
+        let cfg = AntiDpiConfig {
+            mode: AntiDpiMode::TlsMultiSplit,
+            http_host_split: true,
+            ..Default::default()
+        };
+        let segs = plan_antidpi_segments(req, &cfg);
+        assert_eq!(segs.len(), 2);
+        assert!(!segs[0].windows(b"blocked-example.com".len()).any(|w| w == b"blocked-example.com"));
+        assert!(!segs[1].windows(b"blocked-example.com".len()).any(|w| w == b"blocked-example.com"));
+        let mut joined = Vec::new();
+        joined.extend_from_slice(&segs[0]);
+        joined.extend_from_slice(&segs[1]);
+        assert_eq!(joined, req);
     }
 }

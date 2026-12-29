@@ -1,62 +1,17 @@
 #!/bin/sh
 set -e
-
-detect_jbroot() {
-    if [ -n "${JBROOT:-}" ] && [ -d "$JBROOT" ]; then
-        echo "$JBROOT"
-        return
-    fi
-    for cand in /var/containers/Bundle/Application/.jbroot-*; do
-        if [ -d "$cand" ]; then
-            echo "$cand"
-            return
-        fi
-    done
-    if [ -d "/var/jb" ]; then
-        echo "/var/jb"
-        return
-    fi
-    echo ""
-}
-
-JB="$(detect_jbroot)"
-if [ -z "$JB" ]; then
-    echo "Cellular Curse: could not detect JBROOT; skipping LaunchDaemon bootstrap" >&2
-    exit 0
+JBROOT=""
+if command -v jbroot >/dev/null 2>&1; then
+    JBROOT="$(jbroot / 2>/dev/null || true)"
+    JBROOT="${JBROOT%/}"
 fi
-
-mkdir -p "$JB/etc/cellular-curse" "$JB/var/log/cellular-curse"
-chmod 755 "$JB/etc/cellular-curse" "$JB/var/log/cellular-curse" 2>/dev/null || true
-chmod 755 "$JB/usr/libexec/cellular-curse-daemon" "$JB/usr/bin/cellular-curse-ctl" "$JB/usr/bin/cellular-curse-probe" 2>/dev/null || true
-chmod 644 "$JB/etc/cellular-curse/config.toml" 2>/dev/null || true
-
-PLIST="$JB/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
+mkdir -p "${JBROOT}/var/log/cellular-curse" "${JBROOT}/etc/cellular-curse"
+PLIST="${JBROOT}/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
 if [ -f "$PLIST" ]; then
-    sed "s|__JBROOT__|$JB|g" "$PLIST" > "${PLIST}.tmp" && mv "${PLIST}.tmp" "$PLIST"
-    chmod 644 "$PLIST" 2>/dev/null || true
+    launchctl unload "$PLIST" >/dev/null 2>&1 || true
+    launchctl load -w "$PLIST" >/dev/null 2>&1 || true
 fi
-
-UICACHE=""
-for u in "$JB/usr/bin/uicache" "$JB/bin/uicache" "/var/jb/usr/bin/uicache"; do
-    if [ -x "$u" ]; then UICACHE="$u"; break; fi
-done
-if [ -n "$UICACHE" ] && [ -d "$JB/Applications/CellularCurse.app" ]; then
-    "$UICACHE" -p "$JB/Applications/CellularCurse.app" >/dev/null 2>&1 || true
+if command -v uicache >/dev/null 2>&1; then
+    uicache -p "${JBROOT}/Applications/CellularCurse.app" >/dev/null 2>&1 || true
 fi
-
-LAUNCHCTL=""
-for l in "$JB/usr/bin/launchctl" "$JB/bin/launchctl" "/bin/launchctl"; do
-    if [ -x "$l" ]; then LAUNCHCTL="$l"; break; fi
-done
-if [ -n "$LAUNCHCTL" ] && [ -f "$PLIST" ]; then
-    (
-        "$LAUNCHCTL" bootout system/com.netpulse.daemon >/dev/null 2>&1 || true
-        "$LAUNCHCTL" bootout system/com.cellularcurse.daemon >/dev/null 2>&1 || true
-        "$LAUNCHCTL" bootout system "$PLIST" >/dev/null 2>&1 || true
-        killall -9 cellular-curse-daemon >/dev/null 2>&1 || true
-        sleep 1
-        "$LAUNCHCTL" bootstrap system "$PLIST" >/dev/null 2>&1 ||             "$LAUNCHCTL" load -w "$PLIST" >/dev/null 2>&1 || true
-    ) >/dev/null 2>&1 &
-fi
-
 exit 0

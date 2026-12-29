@@ -191,7 +191,10 @@ pub fn obfuscate_http_host_header(req: &[u8]) -> Option<Vec<u8>> {
             out.push_str("\r\n");
         }
         if !modified && line.len() >= 5 && line[..5].eq_ignore_ascii_case("host:") {
-            out.push_str("hOsT:");
+            const VARIANTS: [&str; 6] = ["hOsT:", "HoSt:", "hOSt:", "hoSt:", "HOst:", "hOst:"];
+            let mut prng = FastPrng::from_time();
+            let chosen = VARIANTS[prng.gen_range(0, VARIANTS.len() - 1)];
+            out.push_str(chosen);
             out.push_str(&line[5..]);
             modified = true;
         } else {
@@ -226,7 +229,9 @@ mod tests {
     fn http_host_obfuscation_preserves_body() {
         let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\nBODY";
         let obf = obfuscate_http_host_header(raw).expect("host header");
-        assert!(obf.starts_with(b"GET / HTTP/1.1\r\nhOsT: example.com\r\n"));
+        let obf_s = std::str::from_utf8(&obf).expect("utf8");
+        assert!(obf_s.to_ascii_lowercase().starts_with("get / http/1.1\r\nhost: example.com\r\n"));
+        assert!(!obf_s.starts_with("GET / HTTP/1.1\r\nHost:"));
         assert!(obf.ends_with(b"\r\n\r\nBODY"));
     }
 

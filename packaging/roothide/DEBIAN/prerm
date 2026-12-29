@@ -1,29 +1,13 @@
 #!/bin/sh
 set -e
-
-detect_jbroot() {
-    if [ -n "${JBROOT:-}" ] && [ -d "$JBROOT" ]; then echo "$JBROOT"; return; fi
-    for cand in /var/containers/Bundle/Application/.jbroot-*; do
-        if [ -d "$cand" ]; then echo "$cand"; return; fi
-    done
-    if [ -d "/var/jb" ]; then echo "/var/jb"; return; fi
-    echo ""
-}
-
-JB="$(detect_jbroot)"
-if [ -z "$JB" ]; then exit 0; fi
-
-if [ "${1:-remove}" = "remove" ] && [ -x "$JB/usr/bin/cellular-curse-ctl" ]; then
-    JBROOT="$JB" "$JB/usr/bin/cellular-curse-ctl" --reset >/dev/null 2>&1 || true
+JBROOT=""
+if command -v jbroot >/dev/null 2>&1; then
+    JBROOT="$(jbroot / 2>/dev/null || true)"
+    JBROOT="${JBROOT%/}"
 fi
-
-PLIST="$JB/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
-for l in "$JB/usr/bin/launchctl" "$JB/bin/launchctl" "/bin/launchctl"; do
-    if [ -x "$l" ] && [ -f "$PLIST" ]; then
-        "$l" bootout system/com.cellularcurse.daemon >/dev/null 2>&1 || true
-        "$l" bootout system "$PLIST" >/dev/null 2>&1 || true
-        break
-    fi
-done
-
+PLIST="${JBROOT}/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
+if [ -f "$PLIST" ]; then
+    launchctl unload "$PLIST" >/dev/null 2>&1 || true
+fi
+killall -TERM cellular-curse-daemon >/dev/null 2>&1 || true
 exit 0

@@ -6,7 +6,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-#[cfg(feature = "encrypted-dns")]
 use std::sync::OnceLock;
 #[cfg(feature = "encrypted-dns")]
 use tokio::net::TcpSocket;
@@ -96,6 +95,13 @@ pub struct DnsQuestion {
 struct CacheEntry {
     response: Vec<u8>,
     expires_at: Instant,
+}
+
+static SHARED_DNS_CACHE: OnceLock<Arc<RwLock<HashMap<(String, u16), CacheEntry>>>> =
+    OnceLock::new();
+
+fn shared_dns_cache() -> Arc<RwLock<HashMap<(String, u16), CacheEntry>>> {
+    Arc::clone(SHARED_DNS_CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new()))))
 }
 
 fn find_question_end(packet: &[u8]) -> Option<usize> {
@@ -620,8 +626,7 @@ pub async fn run_smart_dns_server(
         .await
         .map_err(|e| format!("DNS bind {bind_addr} failed: {e}"))?;
     let socket = Arc::new(socket);
-    let cache: Arc<RwLock<HashMap<(String, u16), CacheEntry>>> =
-        Arc::new(RwLock::new(HashMap::new()));
+    let cache = shared_dns_cache();
 
     let mut buf = vec![0u8; 4096];
     loop {
@@ -932,22 +937,72 @@ fn parse_dns_ip_answers(resp: &[u8]) -> Vec<IpAddr> {
 
 /// Resolves a hostname directly against configured upstream DNS (DoT/DoH/UDP),
 /// bypassing OS mDNSResponder to prevent proxy/AdGuard deadlocks.
+async fn resolve_qtype_cached(host: &str, qt: u16, dns_cfg: &DnsConfig) -> Vec<IpAddr> {
+    let qname = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if qname.is_empty() {
+        return Vec::new();
+    }
+    let epoch = DNS_CACHE_EPOCH.load(Ordering::Relaxed);
+    let key = (format!("{epoch}:{qname}"), qt);
+    let cache = shared_dns_cache();
+    {
+        let guard = cache.read().await;
+        if let Some(entry) = guard.get(&key) {
+            if Instant::now() < entry.expires_at {
+                return parse_dns_ip_answers(&entry.response);
+            }
+        }
+    }
+    let Some(query) = build_dns_query(&qname, qt) else {
+        return Vec::new();
+    };
+    let resp = match forward_upstream(&query, dns_cfg).await {
+        Some(r) => Some(r),
+        None => forward_udp_pair(&query, dns_cfg).await,
+    };
+    let Some(r) = resp else {
+        return Vec::new();
+    };
+    if r.len() >= 12 {
+        let rcode = r[3] & 0x0F;
+        if rcode == 0 || rcode == 3 {
+            let ttl_secs = if rcode == 3 { 15 } else { extract_min_dns_ttl(&r) };
+            let mut w = cache.write().await;
+            if w.len() > 2048 {
+                let now = Instant::now();
+                w.retain(|_, v| now < v.expires_at);
+                if w.len() > 2048 {
+                    w.clear();
+                }
+            }
+            w.insert(
+                key,
+                CacheEntry {
+                    response: r.clone(),
+                    expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                },
+            );
+        }
+    }
+    parse_dns_ip_answers(&r)
+}
+
 pub async fn resolve_host_direct(host: &str, dns_cfg: &DnsConfig, include_v6: bool) -> Vec<IpAddr> {
     let mut ips = Vec::new();
-    let qtypes: &[u16] = if include_v6 { &[1, 28] } else { &[1] };
-    for &qt in qtypes {
-        let Some(query) = build_dns_query(host, qt) else {
-            continue;
-        };
-        let resp = match forward_upstream(&query, dns_cfg).await {
-            Some(r) => Some(r),
-            None => forward_udp_pair(&query, dns_cfg).await,
-        };
-        if let Some(r) = resp {
-            for ip in parse_dns_ip_answers(&r) {
-                if !ips.contains(&ip) {
-                    ips.push(ip);
-                }
+    if include_v6 {
+        let (v4, v6) = tokio::join!(
+            resolve_qtype_cached(host, 1, dns_cfg),
+            resolve_qtype_cached(host, 28, dns_cfg)
+        );
+        for ip in v4.into_iter().chain(v6.into_iter()) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    } else {
+        for ip in resolve_qtype_cached(host, 1, dns_cfg).await {
+            if !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
     }

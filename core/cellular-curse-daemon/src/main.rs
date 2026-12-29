@@ -1145,12 +1145,9 @@ async fn write_initial_pipeline<W: AsyncWriteExt + Unpin>(
         vec![data.to_vec()]
     };
 
+    let _ = is_tls;
     let should_obf_split = use_obf
-        && match obf.profile {
-            ObfuscationProfile::StealthTls => is_tls,
-            ObfuscationProfile::RandomPadding => true,
-            _ => false,
-        };
+        && matches!(obf.profile, ObfuscationProfile::RandomPadding);
 
     let mut final_chunks: Vec<Vec<u8>> = Vec::with_capacity(base_segments.len() * 4);
     if should_obf_split {
@@ -1275,7 +1272,7 @@ fn configure_socket_fd_pre_connect(
 
     if cfg.obfuscation.enabled
         && (cfg.obfuscation.profile == ObfuscationProfile::MssClamped
-            || cfg.obfuscation.tcp_mss_clamp > 0)
+            || (cfg.obfuscation.tcp_mss_clamp > 0 && darwin::cached_nat64_prefix().is_some()))
     {
         let mss = obfuscation::recommended_mss(cfg.obfuscation.tcp_mss_clamp, is_v6);
         let _ = darwin::set_tcp_maxseg(fd, mss);
@@ -1800,7 +1797,7 @@ async fn relay_bidirectional(
     if !bypass
         && cfg.obfuscation.enabled
         && (cfg.obfuscation.profile == ObfuscationProfile::MssClamped
-            || cfg.obfuscation.tcp_mss_clamp > 0)
+            || (cfg.obfuscation.tcp_mss_clamp > 0 && nat64_detected))
     {
         features.push(format!("MSS:{}", cfg.obfuscation.tcp_mss_clamp));
     }
@@ -1906,7 +1903,7 @@ async fn relay_bidirectional(
     let up_task = tokio::spawn(async move {
         let mut tb: Option<TokenBucket> = init_ul.map(TokenBucket::new);
         let mut rng = FastRng::new();
-        let mut buf = vec![0u8; 32 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         let mut first_packet = initial_payload.is_empty();
         let mut chunks_seen: u32 = 0;
         let mut strict_applied = init_strict;
@@ -2044,7 +2041,7 @@ async fn relay_bidirectional(
     let dn_task = tokio::spawn(async move {
         let mut tb: Option<TokenBucket> = init_dl.map(TokenBucket::new);
         let mut rng = FastRng::new();
-        let mut buf = vec![0u8; 32 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         let mut chunks_seen: u32 = 0;
         let mut strict_applied = init_strict;
 

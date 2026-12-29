@@ -1,7 +1,7 @@
 use crate::config::{detect_jbroot, CellularCurseConfig, UtunConfig};
 use crate::darwin;
 use crate::state::UtunStatus;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
 #[cfg(unix)]
@@ -19,9 +19,11 @@ pub const DARWIN_AF_INET6: u32 = 30;
 const IP_PROTO_ICMP: u8 = 1;
 const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
-const UDP_SESSION_IDLE_SECS: u64 = 45;
+const UDP_SESSION_IDLE_SECS: u64 = 120;
 const TCP_SESSION_IDLE_SECS: u64 = 75;
 const MAX_UDP_SESSIONS: usize = 1024;
+const MAX_UDP_ALLOWED_PEERS: usize = 512;
+const MAX_UDP_RECV_PER_TICK: usize = 16;
 const MAX_TCP_SESSIONS: usize = 1024;
 const TCP_MAX_SEG_PAYLOAD: usize = 1340;
 
@@ -489,14 +491,75 @@ pub fn start_utun_tunnel(
     })
 }
 
+#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
+struct ClientUdpKey {
+    client_ip: Ipv4Addr,
+    client_port: u16,
+}
+
 struct UdpNatSession {
     socket: UdpSocket,
     client_ip: Ipv4Addr,
     client_port: u16,
-    remote_ip: Ipv4Addr,
-    remote_port: u16,
     nat64_prefix: Option<[u8; 12]>,
+    allowed_remote_ips: HashSet<Ipv4Addr>,
+    allowed_remote_order: VecDeque<Ipv4Addr>,
     last_active: Instant,
+}
+
+impl UdpNatSession {
+    fn new(
+        socket: UdpSocket,
+        client_ip: Ipv4Addr,
+        client_port: u16,
+        nat64_prefix: Option<[u8; 12]>,
+    ) -> Self {
+        Self {
+            socket,
+            client_ip,
+            client_port,
+            nat64_prefix,
+            allowed_remote_ips: HashSet::new(),
+            allowed_remote_order: VecDeque::new(),
+            last_active: Instant::now(),
+        }
+    }
+
+    fn allow_remote_ip(&mut self, ip: Ipv4Addr) {
+        if self.allowed_remote_ips.insert(ip) {
+            if self.allowed_remote_order.len() >= MAX_UDP_ALLOWED_PEERS {
+                if let Some(oldest) = self.allowed_remote_order.pop_front() {
+                    self.allowed_remote_ips.remove(&oldest);
+                }
+            }
+            self.allowed_remote_order.push_back(ip);
+        }
+    }
+
+    fn allows_remote_ip(&self, ip: Ipv4Addr) -> bool {
+        self.allowed_remote_ips.contains(&ip)
+    }
+}
+
+fn decode_udp_peer_ipv4(
+    from: SocketAddr,
+    nat64_prefix: Option<[u8; 12]>,
+) -> Option<(Ipv4Addr, u16)> {
+    match from {
+        SocketAddr::V4(v4) => Some((*v4.ip(), v4.port())),
+        SocketAddr::V6(v6) => {
+            let oct = v6.ip().octets();
+            if oct[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+                return Some((Ipv4Addr::new(oct[12], oct[13], oct[14], oct[15]), v6.port()));
+            }
+            if let Some(prefix) = nat64_prefix {
+                if oct[..12] == prefix {
+                    return Some((Ipv4Addr::new(oct[12], oct[13], oct[14], oct[15]), v6.port()));
+                }
+            }
+            None
+        }
+    }
 }
 
 struct PendingDnsQuery {
@@ -680,7 +743,7 @@ fn run_utun_loop(
     };
     let mut udp_rx_buf = vec![0u8; 4096];
     let mut tcp_rx_buf = vec![0u8; TCP_MAX_SEG_PAYLOAD];
-    let mut udp_sessions: HashMap<FlowKey, UdpNatSession> = HashMap::new();
+    let mut udp_sessions: HashMap<ClientUdpKey, UdpNatSession> = HashMap::new();
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
     let mut pending_bpf_dns: Vec<PendingBpfDnsQuery> = Vec::new();
@@ -1003,11 +1066,9 @@ fn run_utun_loop(
                         }
 
                         if utun_cfg.relay_udp {
-                            let key = FlowKey {
+                            let key = ClientUdpKey {
                                 client_ip: src_ip,
                                 client_port: src_port,
-                                remote_ip: dst_ip,
-                                remote_port: dst_port,
                             };
                             if !udp_sessions.contains_key(&key) {
                                 if udp_sessions.len() >= MAX_UDP_SESSIONS {
@@ -1028,21 +1089,14 @@ fn run_utun_loop(
                                 if let Ok((sock, used_prefix)) = sock_res {
                                     udp_sessions.insert(
                                         key,
-                                        UdpNatSession {
-                                            socket: sock,
-                                            client_ip: src_ip,
-                                            client_port: src_port,
-                                            remote_ip: dst_ip,
-                                            remote_port: dst_port,
-                                            nat64_prefix: used_prefix,
-                                            last_active: Instant::now(),
-                                        },
+                                        UdpNatSession::new(sock, src_ip, src_port, used_prefix),
                                     );
                                     metrics.udp_sessions.store(udp_sessions.len(), Ordering::Relaxed);
                                 }
                             }
                             if let Some(sess) = udp_sessions.get_mut(&key) {
                                 sess.last_active = Instant::now();
+                                sess.allow_remote_ip(dst_ip);
                                 let target = if let Some(prefix) = sess.nat64_prefix {
                                     SocketAddr::V6(SocketAddrV6::new(
                                         darwin::synthesize_nat64_v6(dst_ip, prefix),
@@ -1311,22 +1365,30 @@ fn run_utun_loop(
             pending_dns = keep_dns;
         }
 
-        // 3. Poll active UDP NAT sockets for return traffic
+        // 3. Poll active UDP NAT sockets for return traffic (NAT Type 2: EIM + Address-Restricted Cone)
         for sess in udp_sessions.values_mut() {
-            match sess.socket.recv_from(&mut udp_rx_buf) {
-                Ok((n, _from)) if n > 0 => {
-                    did_work = true;
-                    sess.last_active = Instant::now();
-                    let resp_ip = build_ipv4_udp_packet(
-                        sess.remote_ip,
-                        sess.remote_port,
-                        sess.client_ip,
-                        sess.client_port,
-                        &udp_rx_buf[..n],
-                    );
-                    let _ = write_utun_ipv4(fd, &resp_ip, metrics);
+            for _ in 0..MAX_UDP_RECV_PER_TICK {
+                match sess.socket.recv_from(&mut udp_rx_buf) {
+                    Ok((n, from)) if n > 0 => {
+                        if let Some((remote_ip, remote_port)) =
+                            decode_udp_peer_ipv4(from, sess.nat64_prefix)
+                        {
+                            if sess.allows_remote_ip(remote_ip) {
+                                did_work = true;
+                                sess.last_active = Instant::now();
+                                let resp_ip = build_ipv4_udp_packet(
+                                    remote_ip,
+                                    remote_port,
+                                    sess.client_ip,
+                                    sess.client_port,
+                                    &udp_rx_buf[..n],
+                                );
+                                let _ = write_utun_ipv4(fd, &resp_ip, metrics);
+                            }
+                        }
+                    }
+                    _ => break,
                 }
-                _ => {}
             }
         }
 
@@ -1383,7 +1445,7 @@ fn run_utun_loop(
     metrics.tcp_sessions.store(0, Ordering::Relaxed);
 }
 
-fn evict_oldest_udp_session(sessions: &mut HashMap<FlowKey, UdpNatSession>) {
+fn evict_oldest_udp_session(sessions: &mut HashMap<ClientUdpKey, UdpNatSession>) {
     if let Some(oldest_key) = sessions
         .iter()
         .min_by_key(|(_, s)| s.last_active)
@@ -1804,5 +1866,51 @@ mod tests {
         assert_eq!(hits[0].client_mac, client_mac);
         assert_eq!(hits[0].gw_mac, gw_mac);
         assert_eq!(hits[0].payload, &dns_payload);
+    }
+
+    #[test]
+    fn nat2_decode_udp_peer_ipv4_handles_v4_mapped_and_nat64() {
+        use std::net::Ipv6Addr;
+
+        let v4_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 3478));
+        assert_eq!(
+            decode_udp_peer_ipv4(v4_addr, None),
+            Some((Ipv4Addr::new(8, 8, 8, 8), 3478))
+        );
+
+        let mapped = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0101, 0x0101);
+        assert_eq!(
+            decode_udp_peer_ipv4(SocketAddr::V6(SocketAddrV6::new(mapped, 3479, 0, 0)), None),
+            Some((Ipv4Addr::new(1, 1, 1, 1), 3479))
+        );
+
+        let wkp = darwin::WELL_KNOWN_NAT64_PREFIX;
+        let synth = darwin::synthesize_nat64_v6(Ipv4Addr::new(9, 9, 9, 9), wkp);
+        assert_eq!(
+            decode_udp_peer_ipv4(SocketAddr::V6(SocketAddrV6::new(synth, 5353, 0, 0)), Some(wkp)),
+            Some((Ipv4Addr::new(9, 9, 9, 9), 5353))
+        );
+        assert_eq!(
+            decode_udp_peer_ipv4(SocketAddr::V6(SocketAddrV6::new(synth, 5353, 0, 0)), None),
+            None
+        );
+    }
+
+    #[test]
+    fn nat2_address_restricted_cone_tracks_and_bounds_allowed_ips() {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        let mut sess = UdpNatSession::new(sock, Ipv4Addr::new(172, 20, 10, 2), 3074, None);
+        let first = Ipv4Addr::new(198, 51, 100, 1);
+        sess.allow_remote_ip(first);
+        assert!(sess.allows_remote_ip(first));
+        assert!(!sess.allows_remote_ip(Ipv4Addr::new(203, 0, 113, 9)));
+
+        for i in 1..=MAX_UDP_ALLOWED_PEERS {
+            let ip = Ipv4Addr::new(10, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8, 1);
+            sess.allow_remote_ip(ip);
+        }
+        assert!(!sess.allows_remote_ip(first));
+        assert_eq!(sess.allowed_remote_ips.len(), MAX_UDP_ALLOWED_PEERS);
+        assert_eq!(sess.allowed_remote_order.len(), MAX_UDP_ALLOWED_PEERS);
     }
 }

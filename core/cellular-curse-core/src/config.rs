@@ -531,7 +531,7 @@ impl CellularCurseConfig {
                 self.antidpi.enabled_clients = true;
                 self.antidpi.mode = AntiDpiMode::TlsMultiSplit;
                 self.antidpi.split_pos = 2;
-                self.antidpi.split_delay_ms = 4;
+                self.antidpi.split_delay_ms = 1;
                 self.antidpi.http_host_split = true;
                 self.obfuscation.enabled = true;
                 self.obfuscation.profile = ObfuscationProfile::StealthTls;
@@ -539,7 +539,7 @@ impl CellularCurseConfig {
                 self.obfuscation.max_chunk_bytes = 24;
                 self.obfuscation.tcp_mss_clamp = 1280;
                 self.obfuscation.randomize_http_headers = true;
-                self.obfuscation.jitter_micros = 1500;
+                self.obfuscation.jitter_micros = 400;
                 self.proxy.block_quic_udp443 = true;
                 self.dns.enabled = true;
                 self.dns.upstream_mode = DnsUpstreamMode::Dot;

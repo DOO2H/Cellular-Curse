@@ -1,11 +1,9 @@
 Package: com.cellularcurse.ios
 Name: Cellular Curse
-Version: 2.6.0
+Version: 2.6.2
 Architecture: iphoneos-arm64
-Description: Cellular Curse v2.6.0 — Pure Rust Darwin utun L3 + BPF bridge100 Hotspot DNS engine, auto Hotspot Watchdog, 1024-session concurrency, custom app icon, High-performance Rootless iOS network core with real IPv6 kernel/PF/ND6 lockdown, Strict Hotspot Proxy, Anti-DPI & Obfuscation, per-host bandwidth/jitter shaper, rustls Encrypted Smart DNS (DoT/DoH), operational presets, and native Arabic UI.
-Maintainer: Cellular Curse Team <support@cellularcurse.local>
-Author: Cellular Curse Team
+Description: Cellular Curse v2.6.2 — Surgical Anti-DPI, Shared Parallel DNS Cache, NAT Type 2 UDP Cone, Pure Rust Darwin utun L3, Hotspot BPF DNS, Smart DoT/DoH & Real IPv6 Lockdown (Rootless)
+Maintainer: Cellular Curse <dev@cellularcurse.local>
+Author: Cellular Curse
 Section: Networking
 Depends: firmware (>= 15.0)
-Conflicts: com.netpulse.ios
-Replaces: com.netpulse.ios

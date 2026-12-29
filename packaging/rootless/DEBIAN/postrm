@@ -1,12 +1,8 @@
 #!/bin/sh
 set -e
-
-case "${1:-remove}" in
-    remove|purge)
-        if [ -x /var/jb/usr/bin/uicache ]; then
-            /var/jb/usr/bin/uicache -u /var/jb/Applications/CellularCurse.app 2>/dev/null || true
-        fi
-        ;;
-esac
-
+if [ -x /var/jb/usr/bin/uicache ]; then
+    /var/jb/usr/bin/uicache -u /var/jb/Applications/CellularCurse.app >/dev/null 2>&1 || true
+elif command -v uicache >/dev/null 2>&1; then
+    uicache -u /var/jb/Applications/CellularCurse.app >/dev/null 2>&1 || true
+fi
 exit 0

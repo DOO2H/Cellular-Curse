@@ -1,4 +1,14 @@
-# Cellular Curse v2.6.0 (iOS RootHide & Rootless)
+# Cellular Curse v2.6.2 (iOS RootHide & Rootless)
+
+## أبرز ما هو جديد في الإصدار v2.6.2
+- **تخفّي جراحي وسرعة أعلى للمصافحة (`antidpi.rs`, `obfuscation.rs`, `main.rs`, `config.rs`)**:
+  - قطع قيمة `Host` داخل اسم النطاق نفسه وتدوير عشوائي لحالة أحرف `Host:` لتفادي البصمة الثابتة، مع إزاحة عشوائية دقيقة داخل `SNI` في `TlsMultiSplit` و`Aggressive`.
+  - إزالة التقطيع المفرط في `StealthTls` وتقليص التأخير في `stealth_antidpi` (`split_delay_ms=1`, `jitter_micros=400`)، وقصر `TCP_MAXSEG` على `MssClamped`/`NAT64`، ورفع مخزن التمرير (`Relay`) إلى `64 KB`.
+- **تسريع وإخفاء DNS (`dns.rs`)**: مشاركة `DNS Cache` عالمياً مع `resolve_host_direct` وتنفيذ استعلامَي `A` و`AAAA` بالتوازي مع إبقاء قواعد الحظر قبل الكاش.
+- **كشف خنق إحصائي يدوي (`speedtest.rs`)**: دمج `KS + Normalized Area Test` ومقاييس `TCP_CONNECTION_INFO` (`rttvar_ms` و`tx_retransmit`) وفحص ترويسات الحقن دون تغيير بنية JSON.
+- **ترقية مرحّل UDP في `utun.rs` إلى NAT Type 2 (EIM + Address-Restricted Cone)** مع دعم IPv4 و`::ffff:a.b.c.d` وNAT64 ومهلة خمول `120s` وتفريغ `16` حزمة/دورة.
+
+---
 
 ## أبرز ما هو جديد في الإصدار v2.6.0
 - **محرك التقاط DNS لنقطة الاتصال عبر Darwin BPF (`bridge100`) بدون الحاجة لـ `pfctl`**: يلتقط استعلامات `UDP/53` الموجهة لبوابة `172.20.10.1` ويمررها تلقائياً إلى **Smart DNS (DoT/DoH)** ثم يحقن الرد مباشرة على الطبقة الثانية (`Ethernet/IPv4/UDP`).
