@@ -1094,14 +1094,6 @@ private struct GameServerCard: View {
     let snapshot: GameServersSnapshot
     @ObservedObject var client: CellularCurseClient
     @State private var showControls = false
-    @State private var dlKb = 0.0
-    @State private var ulKb = 0.0
-    @State private var upDelay = 0.0
-    @State private var upJitter = 0.0
-    @State private var downDelay = 0.0
-    @State private var downJitter = 0.0
-    @State private var upMode = "uniform"
-    @State private var downMode = "uniform"
 
     private var pingColor: Color {
         guard let ms = flow.latency_ms else { return .secondary }
@@ -1136,65 +1128,122 @@ private struct GameServerCard: View {
                 Text("حزم \(flow.packets)")
                 if flow.blocked { Text("محظور").foregroundColor(.red) }
             }.font(.caption)
-            HStack {
-                Button("التحكم") { showControls.toggle() }
-                Button("إعادة ضبط") {
+            HStack(spacing: 12) {
+                Button {
+                    showControls = true
+                } label: {
+                    Label("التحكم", systemImage: "slider.horizontal.3")
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.2))
+                        .clipShape(Capsule())
+                }
+                Button {
                     Task {
                         await client.gameServerAction(["action": "unblock", "kind": "ip", "value": flow.server_ip])
                         await client.gameServerAction(["action": "remove_limit", "kind": "ip", "value": flow.server_ip])
                         await client.gameServerAction(["action": "remove_delay", "kind": "ip", "value": flow.server_ip])
                     }
+                } label: {
+                    Label("إعادة ضبط", systemImage: "arrow.counterclockwise")
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.gray.opacity(0.2))
+                        .clipShape(Capsule())
                 }
-            }.buttonStyle(.borderless).font(.caption)
-            if showControls {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("الحظر").font(.caption.bold())
-                    HStack {
-                        Button("حظر السيرفر") { Task { await client.gameServerAction(["action": "block", "kind": "ip", "value": flow.server_ip]) } }
-                        Button("حظر الدولة \(flow.country_code)") { Task { await client.gameServerAction(["action": "block", "kind": "country", "value": flow.country_code]) } }
-                    }
-                    HStack {
-                        Button("إلغاء حظر السيرفر") { Task { await client.gameServerAction(["action": "unblock", "kind": "ip", "value": flow.server_ip]) } }
-                        Button("إلغاء حظر الدولة") { Task { await client.gameServerAction(["action": "unblock", "kind": "country", "value": flow.country_code]) } }
-                    }
-                    Text("حدود السرعة").font(.caption.bold())
-                    Stepper("تنزيل \(Int(dlKb)) KB/s", value: $dlKb, in: 0...100000, step: 16)
-                    Stepper("رفع \(Int(ulKb)) KB/s", value: $ulKb, in: 0...100000, step: 16)
-                    HStack {
-                        Button("تطبيق الحد") {
-                            Task { await client.gameServerAction(["action": "limit", "kind": "ip", "value": flow.server_ip, "download_bps": String(UInt64(dlKb) * 1024), "upload_bps": String(UInt64(ulKb) * 1024)]) }
-                        }
-                        Button("إزالة الحد") { Task { await client.gameServerAction(["action": "remove_limit", "kind": "ip", "value": flow.server_ip]) } }
-                    }
-                    Text("تأخير وتذبذب الرفع").font(.caption.bold())
-                    Stepper("تأخير الرفع \(Int(upDelay)) ms", value: $upDelay, in: 0...500, step: 5)
-                    Slider(value: $upDelay, in: 0...500, step: 1)
-                    Stepper("تذبذب الرفع \(Int(upJitter)) ms", value: $upJitter, in: 0...500, step: 5)
-                    Picker("نمط تذبذب الرفع", selection: $upMode) {
-                        Text("منتظم").tag("uniform"); Text("غاوسي").tag("gaussian"); Text("دفعات").tag("burst")
-                    }
-                    Text("تأخير وتذبذب التنزيل").font(.caption.bold())
-                    Stepper("تأخير التنزيل \(Int(downDelay)) ms", value: $downDelay, in: 0...500, step: 5)
-                    Slider(value: $downDelay, in: 0...500, step: 1)
-                    Stepper("تذبذب التنزيل \(Int(downJitter)) ms", value: $downJitter, in: 0...500, step: 5)
-                    Picker("نمط تذبذب التنزيل", selection: $downMode) {
-                        Text("منتظم").tag("uniform"); Text("غاوسي").tag("gaussian"); Text("دفعات").tag("burst")
-                    }
-                    HStack {
-                        Button("تطبيق التأخير") {
-                            Task { await client.gameServerAction([
-                                "action": "delay", "kind": "ip", "value": flow.server_ip,
-                                "up_delay_ms": String(Int(upDelay)), "up_jitter_ms": String(Int(upJitter)), "up_jitter_mode": upMode,
-                                "down_delay_ms": String(Int(downDelay)), "down_jitter_ms": String(Int(downJitter)), "down_jitter_mode": downMode
-                            ]) }
-                        }
-                        Button("إزالة التأخير") { Task { await client.gameServerAction(["action": "remove_delay", "kind": "ip", "value": flow.server_ip]) } }
-                    }
-                }.font(.caption)
             }
+            .buttonStyle(.borderless)
+            .font(.caption)
+        }
+        .sheet(isPresented: $showControls) {
+            GameServerControlsSheet(flow: flow, client: client)
         }
         .padding(10)
         .background(Color(white: 0.08))
         .cornerRadius(14)
+    }
+}
+
+private struct GameServerControlsSheet: View {
+    let flow: GameFlowView
+    @ObservedObject var client: CellularCurseClient
+    @Environment(\.dismiss) private var dismiss
+    @State private var dlKb = 0.0
+    @State private var ulKb = 0.0
+    @State private var upDelay = 0.0
+    @State private var upJitter = 0.0
+    @State private var downDelay = 0.0
+    @State private var downJitter = 0.0
+    @State private var upMode = "uniform"
+    @State private var downMode = "uniform"
+    @State private var status: String?
+
+    private func send(_ body: [String: String], _ done: String) {
+        Task {
+            await client.gameServerAction(body)
+            await MainActor.run { status = done }
+        }
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(flow.server).font(.subheadline.monospaced())
+                        Text("\(flow.country_ar) (\(flow.country_code)) • \(flow.device)").font(.caption).foregroundColor(.secondary)
+                    }
+                    if let s = status {
+                        Label(s, systemImage: "checkmark.circle.fill").foregroundColor(.green).font(.caption)
+                    }
+                }
+                Section("الحظر") {
+                    Button("حظر هذا السيرفر") { send(["action": "block", "kind": "ip", "value": flow.server_ip], "تم حظر السيرفر") }
+                        .foregroundColor(.red)
+                    Button("حظر كل سيرفرات \(flow.country_ar)") { send(["action": "block", "kind": "country", "value": flow.country_code], "تم حظر الدولة") }
+                        .foregroundColor(.red)
+                    Button("إلغاء حظر السيرفر") { send(["action": "unblock", "kind": "ip", "value": flow.server_ip], "تم إلغاء حظر السيرفر") }
+                    Button("إلغاء حظر الدولة") { send(["action": "unblock", "kind": "country", "value": flow.country_code], "تم إلغاء حظر الدولة") }
+                }
+                Section("حدود السرعة (0 = بدون حد)") {
+                    Stepper("التحميل: \(Int(dlKb)) KB/s", value: $dlKb, in: 0...100000, step: 16)
+                    Stepper("الرفع: \(Int(ulKb)) KB/s", value: $ulKb, in: 0...100000, step: 16)
+                    Button("تطبيق الحد") {
+                        send(["action": "limit", "kind": "ip", "value": flow.server_ip,
+                              "download_bps": String(UInt64(dlKb) * 1024), "upload_bps": String(UInt64(ulKb) * 1024)], "تم تطبيق حد السرعة")
+                    }
+                    Button("إزالة الحد") { send(["action": "remove_limit", "kind": "ip", "value": flow.server_ip], "تمت إزالة الحد") }
+                }
+                Section("الرفع: التأخير والتذبذب") {
+                    Stepper("التأخير: \(Int(upDelay)) ms", value: $upDelay, in: 0...500, step: 5)
+                    Slider(value: $upDelay, in: 0...500, step: 1)
+                    Stepper("التذبذب: \(Int(upJitter)) ms", value: $upJitter, in: 0...500, step: 5)
+                    Picker("النمط", selection: $upMode) {
+                        Text("منتظم").tag("uniform"); Text("غاوسي").tag("gaussian"); Text("دفعات").tag("burst")
+                    }.pickerStyle(.segmented)
+                }
+                Section("التحميل: التأخير والتذبذب") {
+                    Stepper("التأخير: \(Int(downDelay)) ms", value: $downDelay, in: 0...500, step: 5)
+                    Slider(value: $downDelay, in: 0...500, step: 1)
+                    Stepper("التذبذب: \(Int(downJitter)) ms", value: $downJitter, in: 0...500, step: 5)
+                    Picker("النمط", selection: $downMode) {
+                        Text("منتظم").tag("uniform"); Text("غاوسي").tag("gaussian"); Text("دفعات").tag("burst")
+                    }.pickerStyle(.segmented)
+                }
+                Section {
+                    Button("تطبيق التأخير والتذبذب") {
+                        send(["action": "delay", "kind": "ip", "value": flow.server_ip,
+                              "up_delay_ms": String(Int(upDelay)), "up_jitter_ms": String(Int(upJitter)), "up_jitter_mode": upMode,
+                              "down_delay_ms": String(Int(downDelay)), "down_jitter_ms": String(Int(downJitter)), "down_jitter_mode": downMode],
+                             "تم تطبيق التأخير")
+                    }
+                    Button("إزالة التأخير") { send(["action": "remove_delay", "kind": "ip", "value": flow.server_ip], "تمت إزالة التأخير") }
+                }
+            }
+            .navigationTitle("التحكم بالسيرفر")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("تم") { dismiss() } }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
     }
 }

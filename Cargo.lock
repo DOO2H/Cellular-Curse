@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "cellular-curse-core"
-version = "2.7.0-beta.9"
+version = "2.7.0-beta.10"
 dependencies = [
  "cc",
  "libc",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "cellular-curse-ctl"
-version = "2.7.0-beta.9"
+version = "2.7.0-beta.10"
 dependencies = [
  "cellular-curse-core",
  "serde_json",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "cellular-curse-daemon"
-version = "2.7.0-beta.9"
+version = "2.7.0-beta.10"
 dependencies = [
  "cellular-curse-core",
  "serde",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "cellular-curse-probe"
-version = "2.7.0-beta.9"
+version = "2.7.0-beta.10"
 dependencies = [
  "cellular-curse-core",
  "serde_json",
