@@ -2812,6 +2812,7 @@ async fn handle_api_client(
                 if new_cfg.device_policies.is_empty() && !current_dev_pols.is_empty() {
                     new_cfg.device_policies = current_dev_pols;
                 }
+                new_cfg.active_preset = "custom".to_string();
                 new_cfg.sanitize();
                 let old_cfg = ctx.config.read().await.clone();
                 if let Err(e) = new_cfg.save(&ctx.config_path) {

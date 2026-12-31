@@ -66,8 +66,27 @@ final class CellularCurseClient: ObservableObject {
     }
 
     func applyPreset(_ preset: String) async {
-        if await postJSON(path: "api/preset", payload: ["preset": preset]) {
-            await fetchStatus(syncForm: true)
+        let url = baseURL.appendingPathComponent("api/preset")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 35.0
+        do {
+            req.httpBody = try JSONEncoder().encode(["preset": preset])
+            let (data, response) = try await URLSession.shared.data(for: req)
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                if let resp = try? JSONDecoder().decode(ApiActionResponse.self, from: data) {
+                    if let cfg = resp.config {
+                        self.editableConfig = cfg
+                    }
+                    if let msg = resp.message {
+                        self.statusNote = msg
+                    }
+                }
+                await fetchStatus(syncForm: true)
+            }
+        } catch {
+            self.statusNote = "فشل تطبيق الوضع: \(error.localizedDescription)"
         }
     }
 

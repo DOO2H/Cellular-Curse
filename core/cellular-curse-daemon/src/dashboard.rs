@@ -159,13 +159,31 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
     </div>
 
     <div class="card">
-      <h2>🎯 أوضاع التشغيل السريعة (Cellular Curse Presets)</h2>
-      <div class="presets">
-        <button class="preset" onclick="applyPreset('balanced')">⚖️ متوازن (Balanced)</button>
-        <button class="preset" onclick="applyPreset('stealth_antidpi')">🥷 تخفّي وكسر DPI</button>
-        <button class="preset" onclick="applyPreset('ipv4_lockdown')">🛡️ إغلاق IPv6 كامل (IPv4 Only)</button>
-        <button class="preset" onclick="applyPreset('low_latency_gaming')">🎮 ألعاب وبنق منخفض</button>
-        <button class="preset" onclick="applyPreset('hotspot_shield')">📡 درع نقطة الاتصال</button>
+      <h2>
+        <span>🎯 أوضاع التشغيل السريعة (Cellular Curse Presets)</span>
+        <span class="pill info" id="activePresetBadge">مخصص (Custom)</span>
+      </h2>
+      <div class="presets" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px">
+        <button class="preset" id="pre_balanced" onclick="applyPreset('balanced')" style="text-align:right;padding:10px">
+          <div style="font-weight:700">⚖️ متوازن (Balanced)</div>
+          <div class="sub" style="margin-top:3px">Anti-DPI قياسي، بدون تشويش، IPv6 مسموح، QUIC مفتوح، حجب الإعلانات مفعّل.</div>
+        </button>
+        <button class="preset" id="pre_stealth_antidpi" onclick="applyPreset('stealth_antidpi')" style="text-align:right;padding:10px">
+          <div style="font-weight:700">🥷 تخفّي وكسر DPI (Stealth)</div>
+          <div class="sub" style="margin-top:3px">تقطيع TLS متعدد + محرك التشويش + حظر QUIC وDoH المدمج + DoT مشفّر.</div>
+        </button>
+        <button class="preset" id="pre_ipv4_lockdown" onclick="applyPreset('ipv4_lockdown')" style="text-align:right;padding:10px">
+          <div style="font-weight:700">🛡️ إغلاق IPv6 كامل (IPv4 Only)</div>
+          <div class="sub" style="margin-top:3px">إغلاق IPv6 للآيفون والعملاء + حذف AAAA عالمياً + حظر QUIC وDoH المدمج.</div>
+        </button>
+        <button class="preset" id="pre_low_latency_gaming" onclick="applyPreset('low_latency_gaming')" style="text-align:right;padding:10px">
+          <div style="font-weight:700">🎮 ألعاب وبنق منخفض (Gaming)</div>
+          <div class="sub" style="margin-top:3px">تعطيل التشويش والـ Jitter + أولوية QoS/ACK + منع اختناق القفل + أسرع مسار UDP.</div>
+        </button>
+        <button class="preset" id="pre_hotspot_shield" onclick="applyPreset('hotspot_shield')" style="text-align:right;padding:10px">
+          <div style="font-weight:700">📡 درع نقطة الاتصال (Hotspot Shield)</div>
+          <div class="sub" style="margin-top:3px">عزل العملاء + TTL مخصص (64) + حظر التحديثات وIPv6 العملاء وQUIC وDoH.</div>
+        </button>
       </div>
       <div id="ipv6LiveBox" class="sub" style="margin-top:8px;padding:10px;border-radius:10px;background:#0b1324;border:1px solid #1e293b">
         جارٍ فحص حالة حظر IPv6 الفعلية على النواة...
@@ -493,6 +511,8 @@ function hydrateForm(cfg){
   document.getElementById('dns_block_doh').checked=!!cfg.dns.block_hardcoded_doh;
   document.getElementById('ui_allow_lan').checked=!!cfg.ui.allow_lan_dashboard;
   document.getElementById('ui_lan_pass').value=cfg.ui.lan_password||'';
+  if(cfg.adblock){const abcb=document.getElementById('ab_enabled');if(abcb)abcb.checked=cfg.adblock.enabled!==false;}
+  renderActivePreset(cfg.active_preset||'custom');
   renderRules(cfg.rules||{});
 }
 
@@ -823,7 +843,21 @@ async function bypass(secs){await api('/api/bypass','POST',{seconds:secs});toast
 async function emergencyReset(){await api('/api/reset','POST',{});toast('تم تنفيذ استعادة الطوارئ');await refresh(true);}
 async function connAct(id,action){await api('/api/conn','POST',{id,action});toast('تم تنفيذ الأمر على الاتصال');await refresh(false);}
 async function devAct(client_ip,action){await api('/api/device','POST',{client_ip,action});toast('تم تنفيذ الأمر على الجهاز');await refresh(false);}
-async function applyPreset(preset){const r=await api('/api/preset','POST',{preset});toast((r&&r.message)?r.message:'تم تفعيل الوضع');await refresh(true);}
+function renderActivePreset(p){
+  const names={balanced:'⚖️ متوازن (Balanced)',stealth_antidpi:'🥷 تخفّي وكسر DPI',ipv4_lockdown:'🛡️ إغلاق IPv6 كامل',low_latency_gaming:'🎮 ألعاب وبنق منخفض',hotspot_shield:'📡 درع نقطة الاتصال',custom:'✏️ مخصص (Custom)'};
+  const b=document.getElementById('activePresetBadge');
+  if(b){b.textContent='الوضع النشط: '+(names[p]||names.custom);b.className='pill '+(p&&p!=='custom'?'ok':'info');}
+  for(const k of ['balanced','stealth_antidpi','ipv4_lockdown','low_latency_gaming','hotspot_shield']){
+    const btn=document.getElementById('pre_'+k);
+    if(btn){btn.style.borderColor=(k===p)?'#38bdf8':'';btn.style.boxShadow=(k===p)?'0 0 0 1px #38bdf8':'';}
+  }
+}
+async function applyPreset(preset){
+  const r=await api('/api/preset','POST',{preset});
+  if(r&&r.config){currentCfg=r.config;hydrateForm(currentCfg);}
+  toast((r&&r.message)?r.message:'تم تفعيل الوضع');
+  await refresh(true);
+}
 async function flushDnsCache(){const r=await api('/api/dns/flush','POST',{});toast('تم مسح كاش DNS (جيل #'+(r&&r.epoch?r.epoch:'')+')');await refresh(false);}
 function renderAdBlock(ab, ut){
   if(ut){

@@ -304,20 +304,44 @@ struct ContentView: View {
                     }
 
                     Section("أوضاع التشغيل السريعة (Presets)") {
-                        Button("⚖️ الوضع المتوازن (Balanced)") {
-                            Task { await client.applyPreset("balanced") }
+                        let activeP = snap.config.active_preset
+                        HStack {
+                            Text("الوضع النشط حالياً:")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            statusPill(
+                                text: activeP == "balanced" ? "متوازن" :
+                                      activeP == "stealth_antidpi" ? "تخفّي DPI" :
+                                      activeP == "ipv4_lockdown" ? "إغلاق IPv6" :
+                                      activeP == "low_latency_gaming" ? "ألعاب" :
+                                      activeP == "hotspot_shield" ? "درع الهوتسبوت" : "مخصص (Custom)",
+                                color: activeP == "custom" ? .secondary : .green
+                            )
                         }
-                        Button("🥷 تخفّي وكسر DPI (Stealth Anti-DPI)") {
-                            Task { await client.applyPreset("stealth_antidpi") }
-                        }
-                        Button("🛡️ إغلاق IPv6 كامل (IPv4 Lockdown)") {
-                            Task { await client.applyPreset("ipv4_lockdown") }
-                        }
-                        Button("🎮 ألعاب وزمن استجابة منخفض (Low Latency)") {
-                            Task { await client.applyPreset("low_latency_gaming") }
-                        }
-                        Button("📡 درع نقطة الاتصال (Hotspot Shield)") {
-                            Task { await client.applyPreset("hotspot_shield") }
+                        ForEach([
+                            ("balanced", "⚖️ الوضع المتوازن (Balanced)", "Anti-DPI قياسي، بدون تشويش، IPv6 مسموح، QUIC مفتوح، حجب الإعلانات مفعّل."),
+                            ("stealth_antidpi", "🥷 تخفّي وكسر DPI (Stealth)", "تقطيع TLS متعدد + محرك التشويش + حظر QUIC وDoH المدمج + DoT مشفّر."),
+                            ("ipv4_lockdown", "🛡️ إغلاق IPv6 كامل (IPv4 Only)", "إغلاق IPv6 للآيفون والعملاء + حذف AAAA عالمياً + حظر QUIC وDoH المدمج."),
+                            ("low_latency_gaming", "🎮 ألعاب وبنق منخفض (Gaming)", "تعطيل التشويش والـ Jitter + أولوية QoS/ACK + منع اختناق القفل + أسرع مسار UDP."),
+                            ("hotspot_shield", "📡 درع نقطة الاتصال (Hotspot Shield)", "عزل العملاء + TTL مخصص (64) + حظر التحديثات وIPv6 العملاء وQUIC وDoH.")
+                        ], id: \.0) { pid, title, desc in
+                            Button {
+                                Task { await client.applyPreset(pid) }
+                            } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(title).font(.subheadline.bold())
+                                        Text(desc).font(.caption2).foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    if activeP == pid {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.green)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
                         }
                     }
 

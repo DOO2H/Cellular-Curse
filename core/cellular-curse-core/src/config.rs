@@ -410,6 +410,7 @@ impl Default for AdBlockConfig {
 #[serde(default)]
 pub struct CellularCurseConfig {
     pub safe_standby: bool,
+    pub active_preset: String,
     pub deadman_switch_secs: u64,
     pub proxy: ProxyConfig,
     pub antidpi: AntiDpiConfig,
@@ -430,6 +431,7 @@ impl Default for CellularCurseConfig {
     fn default() -> Self {
         Self {
             safe_standby: false,
+            active_preset: "custom".to_string(),
             deadman_switch_secs: 0,
             proxy: ProxyConfig::default(),
             antidpi: AntiDpiConfig::default(),
@@ -554,6 +556,8 @@ impl CellularCurseConfig {
                 self.performance.tcp_nodelay = true;
                 self.performance.priority_qos = true;
                 self.performance.ack_priority = true;
+                self.utun.hotspot_router_enabled = true;
+                self.active_preset = "balanced".to_string();
                 self.sanitize();
                 Ok("تم تطبيق الوضع المتوازن (Balanced).".to_string())
             }
@@ -576,6 +580,8 @@ impl CellularCurseConfig {
                 self.dns.enabled = true;
                 self.dns.upstream_mode = DnsUpstreamMode::Dot;
                 self.dns.block_hardcoded_doh = true;
+                self.utun.hotspot_router_enabled = true;
+                self.active_preset = "stealth_antidpi".to_string();
                 self.sanitize();
                 Ok("تم تطبيق وضع التخفّي وكسر الفحص (Stealth Anti-DPI).".to_string())
             }
@@ -588,6 +594,8 @@ impl CellularCurseConfig {
                 self.proxy.block_quic_udp443 = true;
                 self.dns.enabled = true;
                 self.dns.block_hardcoded_doh = true;
+                self.utun.hotspot_router_enabled = true;
+                self.active_preset = "ipv4_lockdown".to_string();
                 self.sanitize();
                 Ok("تم تطبيق وضع إغلاق IPv6 الكامل وإجبار IPv4 (IPv4 Lockdown).".to_string())
             }
@@ -608,6 +616,8 @@ impl CellularCurseConfig {
                 self.performance.keepalive_count = 4;
                 self.performance.rcvbuf_fast_bytes = 1_048_576;
                 self.performance.sndbuf_fast_bytes = 1_048_576;
+                self.utun.hotspot_router_enabled = true;
+                self.active_preset = "low_latency_gaming".to_string();
                 self.sanitize();
                 Ok("تم تطبيق وضع الألعاب وزمن الاستجابة المنخفض (Low Latency).".to_string())
             }
@@ -623,6 +633,8 @@ impl CellularCurseConfig {
                 self.ipv6.strip_aaaa_globally = true;
                 self.dns.enabled = true;
                 self.dns.block_hardcoded_doh = true;
+                self.utun.hotspot_router_enabled = true;
+                self.active_preset = "hotspot_shield".to_string();
                 self.sanitize();
                 Ok("تم تطبيق درع نقطة الاتصال الصارم (Hotspot Shield).".to_string())
             }
@@ -845,11 +857,57 @@ mod tests {
     }
 
     #[test]
-    fn presets_apply_cleanly() {
-        let mut cfg = CellularCurseConfig::default();
+    fn presets_apply_cleanly_preserve_adblock_and_router_and_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("cc-preset-rt-{}.toml", std::process::id()));
         for name in ["balanced", "stealth_antidpi", "ipv4_lockdown", "low_latency_gaming", "hotspot_shield"] {
+            let mut cfg = CellularCurseConfig::default();
+            assert!(cfg.adblock.enabled);
             assert!(cfg.apply_preset(name).is_ok());
+            assert_eq!(cfg.active_preset, name);
+            assert!(cfg.adblock.enabled, "preset {name} must never silently disable adblock");
+            assert!(cfg.utun.hotspot_router_enabled, "preset {name} must keep hotspot router enabled");
+            match name {
+                "balanced" => {
+                    assert!(!cfg.obfuscation.enabled);
+                    assert!(cfg.ipv6.iphone_ipv6_enabled);
+                    assert!(!cfg.proxy.block_quic_udp443);
+                }
+                "stealth_antidpi" => {
+                    assert!(cfg.obfuscation.enabled);
+                    assert_eq!(cfg.antidpi.mode, AntiDpiMode::TlsMultiSplit);
+                    assert!(cfg.proxy.block_quic_udp443);
+                    assert!(cfg.dns.block_hardcoded_doh);
+                }
+                "ipv4_lockdown" => {
+                    assert!(!cfg.ipv6.iphone_ipv6_enabled);
+                    assert!(!cfg.ipv6.clients_ipv6_enabled);
+                    assert!(cfg.ipv6.strip_aaaa_globally);
+                    assert!(cfg.proxy.block_quic_udp443);
+                }
+                "low_latency_gaming" => {
+                    assert!(!cfg.obfuscation.enabled);
+                    assert_eq!(cfg.antidpi.split_delay_ms, 0);
+                    assert!(cfg.performance.tcp_nodelay);
+                    assert!(cfg.performance.priority_qos);
+                }
+                "hotspot_shield" => {
+                    assert!(cfg.proxy.client_isolation);
+                    assert!(cfg.proxy.block_metered_updates);
+                    assert!(!cfg.ipv6.clients_ipv6_enabled);
+                    assert!(cfg.ttl.custom_clients_ttl_enabled);
+                }
+                _ => {}
+            }
+            cfg.save(&tmp).expect("save preset config");
+            let loaded = CellularCurseConfig::load_or_default(&tmp);
+            assert_eq!(loaded.active_preset, name);
+            assert_eq!(loaded.obfuscation.enabled, cfg.obfuscation.enabled);
+            assert_eq!(loaded.ipv6.strip_aaaa_globally, cfg.ipv6.strip_aaaa_globally);
+            assert_eq!(loaded.proxy.block_quic_udp443, cfg.proxy.block_quic_udp443);
+            assert_eq!(loaded.adblock.enabled, true);
         }
+        let _ = fs::remove_file(&tmp);
+        let mut cfg = CellularCurseConfig::default();
         assert!(cfg.apply_preset("nonexistent").is_err());
     }
 

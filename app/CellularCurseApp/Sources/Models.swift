@@ -715,6 +715,7 @@ struct UiConfig: Codable, Equatable {
 
 struct CellularCurseConfig: Codable, Equatable {
     var safe_standby: Bool
+    var active_preset: String
     var deadman_switch_secs: UInt64
     var proxy: ProxyConfig
     var antidpi: AntiDpiConfig
@@ -733,6 +734,7 @@ struct CellularCurseConfig: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         safe_standby = try c.decodeIfPresent(Bool.self, forKey: .safe_standby) ?? false
+        active_preset = try c.decodeIfPresent(String.self, forKey: .active_preset) ?? "custom"
         deadman_switch_secs = try c.decodeIfPresent(UInt64.self, forKey: .deadman_switch_secs) ?? 0
         proxy = try c.decode(ProxyConfig.self, forKey: .proxy)
         antidpi = try c.decode(AntiDpiConfig.self, forKey: .antidpi)
