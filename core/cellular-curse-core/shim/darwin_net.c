@@ -1627,3 +1627,55 @@ int32_t np_bind_udp_reuse_v6_ll(const char *ifname, uint16_t port, int32_t *err_
     }
     return fd;
 }
+
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach/mach.h>
+
+typedef int (*np_memorystatus_control_fn)(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+
+struct np_jetsam_priority_props {
+    int32_t priority;
+    uint64_t user_data;
+};
+
+int32_t np_raise_jetsam_limit(void) {
+    np_memorystatus_control_fn fn = (np_memorystatus_control_fn)dlsym(RTLD_DEFAULT, "memorystatus_control");
+    if (fn == NULL) {
+        return -1;
+    }
+    pid_t pid = getpid();
+    /* MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES = 2, JETSAM_PRIORITY_IMPORTANT = 14 */
+    struct np_jetsam_priority_props props;
+    props.priority = 14;
+    props.user_data = 0;
+    (void)fn(2, (int32_t)pid, 0, &props, sizeof(props));
+    /* MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK = 5 (-1 = disable HWM kill) */
+    int rc_hwm = fn(5, (int32_t)pid, (uint32_t)-1, NULL, 0);
+    if (rc_hwm != 0) {
+        (void)fn(5, (int32_t)pid, 256, NULL, 0);
+    }
+    /* MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT = 6 (-1 = unlimited, fallback 256 MB) */
+    int rc_lim = fn(6, (int32_t)pid, (uint32_t)-1, NULL, 0);
+    if (rc_lim != 0) {
+        rc_lim = fn(6, (int32_t)pid, 256, NULL, 0);
+    }
+    return (rc_hwm == 0 || rc_lim == 0) ? 0 : -2;
+}
+
+uint64_t np_process_rss_kb(void) {
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (uint64_t)(info.resident_size / 1024ULL);
+    }
+    return 0;
+}
+#else
+int32_t np_raise_jetsam_limit(void) {
+    return 0;
+}
+uint64_t np_process_rss_kb(void) {
+    return 0;
+}
+#endif

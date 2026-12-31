@@ -217,6 +217,8 @@ mod ffi {
         fn np_interface_mac(ifname: *const c_char, mac_out: *mut u8) -> i32;
         fn np_bind_udp_reuse_v4(ipv4_be: u32, port: u16, err_out: *mut i32) -> i32;
         fn np_bind_udp_reuse_v6_ll(ifname: *const c_char, port: u16, err_out: *mut i32) -> i32;
+        fn np_raise_jetsam_limit() -> i32;
+        fn np_process_rss_kb() -> u64;
         fn np_open_bpf_iface(
             ifname: *const c_char,
             buflen_out: *mut i32,
@@ -555,6 +557,14 @@ mod ffi {
         if fd >= 0 { Ok(fd) } else { Err(err) }
     }
 
+    pub fn raise_jetsam_limit() -> i32 {
+        unsafe { np_raise_jetsam_limit() }
+    }
+
+    pub fn process_rss_kb() -> u64 {
+        unsafe { np_process_rss_kb() }
+    }
+
     pub fn bind_udp_reuse_v6_ll(ifname: &str, port: u16) -> Result<i32, i32> {
         let c_name = CString::new(ifname).map_err(|_| 22)?;
         let mut err = 0i32;
@@ -821,6 +831,14 @@ mod ffi {
 
     pub fn bind_udp_reuse_v4(_ip: std::net::Ipv4Addr, _port: u16) -> Result<i32, i32> {
         Err(38)
+    }
+
+    pub fn raise_jetsam_limit() -> i32 {
+        0
+    }
+
+    pub fn process_rss_kb() -> u64 {
+        0
     }
 
     pub fn bind_udp_reuse_v6_ll(_ifname: &str, _port: u16) -> Result<i32, i32> {
@@ -1233,4 +1251,12 @@ pub fn bind_udp_reuse_v4(ip: std::net::Ipv4Addr, port: u16) -> Result<i32, i32> 
 
 pub fn bind_udp_reuse_v6_ll(ifname: &str, port: u16) -> Result<i32, i32> {
     ffi::bind_udp_reuse_v6_ll(ifname, port)
+}
+
+pub fn raise_jetsam_limit() -> i32 {
+    ffi::raise_jetsam_limit()
+}
+
+pub fn process_rss_kb() -> u64 {
+    ffi::process_rss_kb()
 }

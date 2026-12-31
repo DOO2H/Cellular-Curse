@@ -8,8 +8,10 @@ fi
 mkdir -p "${JBROOT}/var/log/cellular-curse" "${JBROOT}/etc/cellular-curse"
 PLIST="${JBROOT}/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
 if [ -f "$PLIST" ]; then
-    launchctl unload "$PLIST" >/dev/null 2>&1 || true
-    launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+    launchctl bootout system/com.cellularcurse.daemon >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
+    sleep 1
+    launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+    launchctl kickstart -k system/com.cellularcurse.daemon >/dev/null 2>&1 || true
 fi
 if command -v uicache >/dev/null 2>&1; then
     uicache -p "${JBROOT}/Applications/CellularCurse.app" >/dev/null 2>&1 || true

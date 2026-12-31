@@ -830,10 +830,10 @@ pub async fn run_smart_dns_server(
                     let rcode = resp[3] & 0x0F;
                     if rcode == 0 || rcode == 3 {
                         let mut w = cache_clone.write().await;
-                        if w.len() > 2048 {
+                        if w.len() > 1024 {
                             let now = Instant::now();
                             w.retain(|_, v| now < v.expires_at);
-                            if w.len() > 2048 {
+                            if w.len() > 1024 {
                                 w.clear();
                             }
                         }
@@ -1146,10 +1146,10 @@ async fn resolve_qtype_cached_checked(host: &str, qt: u16, dns_cfg: &DnsConfig) 
         if rcode == 0 || rcode == 3 {
             let ttl_secs = if rcode == 3 { 15 } else { extract_min_dns_ttl(&r) };
             let mut w = cache.write().await;
-            if w.len() > 2048 {
+            if w.len() > 1024 {
                 let now = Instant::now();
                 w.retain(|_, v| now < v.expires_at);
-                if w.len() > 2048 {
+                if w.len() > 1024 {
                     w.clear();
                 }
             }

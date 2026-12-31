@@ -188,6 +188,18 @@ fn update_pf_and_uplink_gateways(
 
 #[tokio::main]
 async fn main() {
+    let jetsam_rc = darwin::raise_jetsam_limit();
+    let start_rss_kb = darwin::process_rss_kb();
+    println!("[cellular-curse] startup pid={} jetsam_rc={} rss_mb={:.2}", std::process::id(), jetsam_rc, start_rss_kb as f64 / 1024.0);
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let rss_kb = darwin::process_rss_kb();
+            println!("[cellular-curse] heartbeat pid={} rss_mb={:.2}", std::process::id(), rss_kb as f64 / 1024.0);
+        }
+    });
     dns::init_tls_provider();
     let config_path = parse_config_path();
     let cfg = CellularCurseConfig::load_or_default(&config_path);

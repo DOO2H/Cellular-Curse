@@ -3,8 +3,10 @@ set -e
 mkdir -p /var/jb/var/log/cellular-curse /var/jb/etc/cellular-curse
 PLIST="/var/jb/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
 if [ -f "$PLIST" ]; then
-    launchctl unload "$PLIST" >/dev/null 2>&1 || true
-    launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+    launchctl bootout system/com.cellularcurse.daemon >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
+    sleep 1
+    launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+    launchctl kickstart -k system/com.cellularcurse.daemon >/dev/null 2>&1 || true
 fi
 if [ -x /var/jb/usr/bin/uicache ]; then
     /var/jb/usr/bin/uicache -p /var/jb/Applications/CellularCurse.app >/dev/null 2>&1 || true

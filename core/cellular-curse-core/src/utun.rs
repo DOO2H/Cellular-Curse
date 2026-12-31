@@ -989,10 +989,14 @@ fn decode_udp_peer_ipv4(
 /// (which otherwise races with carrier-poisoned ISP DNS / NXDOMAIN) and lets TCP flows
 /// connect via SOCKS5 ATYP=0x03 (DOMAINNAME) — the exact same DoT/DoH + Anti-DPI pipeline
 /// as the explicit HTTP proxy on :10808, with zero manual proxy configuration on clients.
+pub const FAKE_IP_POOL_MAX_ENTRIES: usize = 2048;
+
 pub struct FakeIpPool {
     next_id: u16,
+    lru_clock: u64,
     domain_to_ip: HashMap<String, Ipv4Addr>,
     ip_to_domain: HashMap<Ipv4Addr, String>,
+    ip_last_used: HashMap<Ipv4Addr, u64>,
     ip_to_real: HashMap<Ipv4Addr, Ipv4Addr>,
     real_to_fake: HashMap<Ipv4Addr, Ipv4Addr>,
 }
@@ -1001,11 +1005,21 @@ impl FakeIpPool {
     pub fn new() -> Self {
         Self {
             next_id: 1,
+            lru_clock: 0,
             domain_to_ip: HashMap::new(),
             ip_to_domain: HashMap::new(),
+            ip_last_used: HashMap::new(),
             ip_to_real: HashMap::new(),
             real_to_fake: HashMap::new(),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ip_to_domain.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ip_to_domain.is_empty()
     }
 
     pub fn is_fake_ip(ip: Ipv4Addr) -> bool {
@@ -1053,17 +1067,31 @@ impl FakeIpPool {
         true
     }
 
+    fn evict_lru_batch(&mut self, count: usize) {
+        let mut entries: Vec<(Ipv4Addr, u64)> =
+            self.ip_last_used.iter().map(|(&ip, &ts)| (ip, ts)).collect();
+        entries.sort_unstable_by_key(|&(_, ts)| ts);
+        for (ip, _) in entries.into_iter().take(count) {
+            self.ip_last_used.remove(&ip);
+            if let Some(dom) = self.ip_to_domain.remove(&ip) {
+                self.domain_to_ip.remove(&dom);
+            }
+            if let Some(real) = self.ip_to_real.remove(&ip) {
+                self.real_to_fake.remove(&real);
+            }
+        }
+    }
+
     pub fn get_or_alloc(&mut self, domain: &str) -> Ipv4Addr {
         let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let ts = self.lru_clock;
         if let Some(&ip) = self.domain_to_ip.get(&norm) {
+            self.ip_last_used.insert(ip, ts);
             return ip;
         }
-        if self.ip_to_domain.len() >= 16384 {
-            self.domain_to_ip.clear();
-            self.ip_to_domain.clear();
-            self.ip_to_real.clear();
-            self.real_to_fake.clear();
-            self.next_id = 1;
+        if self.ip_to_domain.len() >= FAKE_IP_POOL_MAX_ENTRIES {
+            self.evict_lru_batch(256);
         }
         let id = self.next_id;
         self.next_id = if self.next_id >= 65000 { 1 } else { self.next_id + 1 };
@@ -1072,8 +1100,12 @@ impl FakeIpPool {
         let ip = Ipv4Addr::new(198, 19, hi, if hi == 0 && lo == 0 { 1 } else { lo });
         if let Some(old_dom) = self.ip_to_domain.insert(ip, norm.clone()) {
             self.domain_to_ip.remove(&old_dom);
+            if let Some(old_real) = self.ip_to_real.remove(&ip) {
+                self.real_to_fake.remove(&old_real);
+            }
         }
         self.domain_to_ip.insert(norm, ip);
+        self.ip_last_used.insert(ip, ts);
         ip
     }
 
@@ -1082,8 +1114,12 @@ impl FakeIpPool {
     }
 
     pub fn record_real_ip(&mut self, fake_ip: Ipv4Addr, real_ip: Ipv4Addr) {
-        if !real_ip.is_unspecified() && !real_ip.is_loopback() {
-            self.ip_to_real.insert(fake_ip, real_ip);
+        if !real_ip.is_unspecified() && !real_ip.is_loopback() && self.ip_to_domain.contains_key(&fake_ip) {
+            if let Some(old_real) = self.ip_to_real.insert(fake_ip, real_ip) {
+                if old_real != real_ip {
+                    self.real_to_fake.remove(&old_real);
+                }
+            }
             self.real_to_fake.insert(real_ip, fake_ip);
         }
     }
@@ -1716,7 +1752,7 @@ fn handle_ipv4_packet(
                     }
                 }
             }
-            if pending_dns.len() < 256 {
+            if pending_dns.len() < 128 {
                 if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
                     let _ = sock.set_nonblocking(true);
                     let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, dns_port));
@@ -1989,7 +2025,7 @@ fn run_utun_loop(
                                                         }
                                                     }
                                                     // 4. All other IPv6 DNS queries (bypass domains, TXT, CNAME, PTR, etc.) -> Smart DNS
-                                                    if pending_dns_v6.len() < 256 {
+                                                    if pending_dns_v6.len() < 128 {
                                                         if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
                                                             let _ = sock.set_nonblocking(true);
                                                             let target = SocketAddr::V4(SocketAddrV4::new(
@@ -2065,6 +2101,7 @@ fn run_utun_loop(
                                         let dst_ip = Ipv4Addr::new(
                                             ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19],
                                         );
+                                        if arp_table.len() >= 256 && !arp_table.contains_key(&src_ip) { arp_table.clear(); }
                                         arp_table.insert(src_ip, src_mac);
                                         metrics
                                             .hotspot_clients_learned
@@ -2215,7 +2252,7 @@ fn run_utun_loop(
                                                                 }
                                                             }
                                                         }
-                                                        if pending_dns.len() < 256 {
+                                                        if pending_dns.len() < 128 {
                                                             if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
                                                                 let _ = sock.set_nonblocking(true);
                                                                 let target = SocketAddr::V4(SocketAddrV4::new(
@@ -2332,7 +2369,7 @@ fn run_utun_loop(
                                                 continue;
                                             }
                                         }
-                                        if pending_utun_dns_v6.len() < 256 {
+                                        if pending_utun_dns_v6.len() < 128 {
                                             if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
                                                 let _ = sock.set_nonblocking(true);
                                                 let target = SocketAddr::V4(SocketAddrV4::new(
@@ -4015,6 +4052,22 @@ resolver #1
                 "2001:16a0:2:200a::2".parse::<Ipv6Addr>().unwrap(),
             ]
         );
+    }
+
+
+    #[test]
+    fn fake_ip_pool_enforces_lru_cap_and_retains_hot_domains() {
+        let mut pool = FakeIpPool::new();
+        let hot_ip = pool.get_or_alloc("hot.pornhub.com");
+        for i in 0..3000u32 {
+            if i % 500 == 0 {
+                // Touch hot domain so LRU keeps it
+                assert_eq!(pool.get_or_alloc("hot.pornhub.com"), hot_ip);
+            }
+            pool.get_or_alloc(&format!("host-{i}.example.com"));
+        }
+        assert!(pool.len() <= FAKE_IP_POOL_MAX_ENTRIES);
+        assert_eq!(pool.lookup_domain(hot_ip), Some("hot.pornhub.com"));
     }
 
 }
