@@ -6,7 +6,7 @@ DIST_DIR="$ROOT_DIR/dist"
 STAGE_DIR="$ROOT_DIR/build-stage-roothide"
 PKG_ROOT_SRC="$ROOT_DIR/packaging/roothide"
 PKG_NAME="com.cellularcurse.ios"
-PKG_VER="2.7.0~path2beta3"
+PKG_VER="2.7.0~path2beta4"
 NO_ENCRYPTED_DNS=0
 
 if [[ "${1:-}" == "--no-encrypted-dns" ]]; then

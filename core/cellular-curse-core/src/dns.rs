@@ -232,10 +232,24 @@ pub fn is_hardcoded_doh_domain(qname: &str) -> bool {
         "dns.adguard-dns.com",
         "mask.icloud.com",
         "mask-h2.icloud.com",
+        "doh.dns.apple.com",
+        "canary.mask.apple-dns.net",
     ];
     DOH_HOSTS
         .iter()
         .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+/// Like `is_hardcoded_doh_domain`, but always exempts the user's own configured DoT/DoH upstream SNIs.
+pub fn is_hardcoded_doh_domain_for_cfg(qname: &str, dns_cfg: &DnsConfig) -> bool {
+    let h = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+    for own in [&dns_cfg.dot_sni, &dns_cfg.dot_secondary_sni, &dns_cfg.doh_sni] {
+        let o = own.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !o.is_empty() && h == o {
+            return false;
+        }
+    }
+    is_hardcoded_doh_domain(&h)
 }
 
 /// Parses an HTTPS DoH URL into (host, port, path).
@@ -655,7 +669,7 @@ pub async fn run_smart_dns_server(
                 return;
             }
 
-            if cfg_now.dns.block_hardcoded_doh && is_hardcoded_doh_domain(&q.qname) {
+            if cfg_now.dns.block_hardcoded_doh && is_hardcoded_doh_domain_for_cfg(&q.qname, &cfg_now.dns) {
                 let resp = build_nxdomain_response(&query);
                 let _ = sock_clone.send_to(&resp, peer).await;
                 return;
@@ -718,8 +732,11 @@ pub async fn run_smart_dns_server(
                 || (is_client_peer && cfg_now.effective_block_clients_ipv6())
                 || (!is_client_peer && cfg_now.effective_block_iphone_ipv6(nat64_active));
 
-            // Block AAAA (28) AND HTTPS/SVCB (65/64) records carrying ipv6hint when IPv6 is disabled
-            if peer_blocks_v6 && (q.qtype == 28 || q.qtype == 65 || q.qtype == 64) {
+            // Block AAAA (28) when IPv6 is disabled, and strip HTTPS/SVCB (65/64) when IPv6 or QUIC is blocked
+            // so iPhone Safari/apps cannot bypass AdGuard/utun via ipv6hint, alpn=h3, or ECH.
+            if (peer_blocks_v6 && (q.qtype == 28 || q.qtype == 65 || q.qtype == 64))
+                || (cfg_now.proxy.block_quic_udp443 && (q.qtype == 65 || q.qtype == 64))
+            {
                 let resp = build_empty_noerror_response(&query);
                 let _ = sock_clone.send_to(&resp, peer).await;
                 return;
@@ -881,6 +898,66 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     None
 }
 
+fn parse_dns_ip_answers_raw(resp: &[u8]) -> (Vec<IpAddr>, bool) {
+    let mut ips = Vec::new();
+    let mut saw_unspecified = false;
+    if resp.len() < 12 {
+        return (ips, false);
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(resp, pos) else {
+            return (ips, false);
+        };
+        if next + 4 > resp.len() {
+            return (ips, false);
+        }
+        pos = next + 4;
+    }
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(resp, pos) else {
+            break;
+        };
+        if next + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > resp.len() {
+            break;
+        }
+        if rtype == 1 && rdlen == 4 {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                resp[rdata_start],
+                resp[rdata_start + 1],
+                resp[rdata_start + 2],
+                resp[rdata_start + 3],
+            ));
+            if ip.is_unspecified() {
+                saw_unspecified = true;
+            } else if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        } else if rtype == 28 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&resp[rdata_start..rdata_end]);
+            let ip = IpAddr::V6(Ipv6Addr::from(octets));
+            if ip.is_unspecified() {
+                saw_unspecified = true;
+            } else if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        pos = rdata_end;
+    }
+    (ips, saw_unspecified)
+}
+
+#[allow(dead_code)]
 fn parse_dns_ip_answers(resp: &[u8]) -> Vec<IpAddr> {
     let mut ips = Vec::new();
     if resp.len() < 12 {
@@ -937,21 +1014,51 @@ fn parse_dns_ip_answers(resp: &[u8]) -> Vec<IpAddr> {
 
 /// Resolves a hostname directly against configured upstream DNS (DoT/DoH/UDP),
 /// bypassing OS mDNSResponder to prevent proxy/AdGuard deadlocks.
-/// Returns true iff a DNS response has RCODE=NOERROR (0) and at least one non-unspecified,
-/// non-loopback IP answer (filters out DNS-block sinkholes like 0.0.0.0 / :: / NXDOMAIN).
-pub fn is_usable_dns_ip_response(resp: &[u8]) -> bool {
-    if resp.len() < 12 || (resp[3] & 0x0F) != 0 {
-        return false;
-    }
-    parse_dns_ip_answers(resp)
-        .into_iter()
-        .any(|ip| !ip.is_unspecified() && !ip.is_loopback())
+/// Classification of a DNS reply from the user's configured upstream (e.g. AdGuard DoT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectDnsResult {
+    /// Upstream returned usable non-unspecified IP addresses.
+    Resolved(Vec<IpAddr>),
+    /// Upstream intentionally blocked the domain (0.0.0.0 / :: sinkhole or NXDOMAIN).
+    /// Callers MUST NOT fall back to Cloudflare 1.1.1.1 or OS lookup_host(), which would unblock ads!
+    BlockedByUpstream,
+    /// Transport timeout/error or server failure (SERVFAIL/REFUSED/FORMERR).
+    Failed,
 }
 
-async fn resolve_qtype_cached(host: &str, qt: u16, dns_cfg: &DnsConfig) -> Vec<IpAddr> {
+/// Classifies a raw DNS wire response from the user's configured upstream.
+pub fn classify_upstream_dns_response(resp: &[u8]) -> DirectDnsResult {
+    if resp.len() < 12 {
+        return DirectDnsResult::Failed;
+    }
+    let rcode = resp[3] & 0x0F;
+    if rcode == 3 {
+        return DirectDnsResult::BlockedByUpstream;
+    }
+    if rcode != 0 {
+        return DirectDnsResult::Failed;
+    }
+    let (usable, saw_unspecified) = parse_dns_ip_answers_raw(resp);
+    if saw_unspecified {
+        return DirectDnsResult::BlockedByUpstream;
+    }
+    if usable.is_empty() {
+        DirectDnsResult::Failed
+    } else {
+        DirectDnsResult::Resolved(usable)
+    }
+}
+
+/// Returns true iff a DNS response has RCODE=NOERROR (0) and at least one non-unspecified,
+/// non-loopback IP answer.
+pub fn is_usable_dns_ip_response(resp: &[u8]) -> bool {
+    matches!(classify_upstream_dns_response(resp), DirectDnsResult::Resolved(ips) if ips.iter().any(|ip| !ip.is_loopback()))
+}
+
+async fn resolve_qtype_cached_checked(host: &str, qt: u16, dns_cfg: &DnsConfig) -> DirectDnsResult {
     let qname = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if qname.is_empty() {
-        return Vec::new();
+        return DirectDnsResult::Failed;
     }
     let epoch = DNS_CACHE_EPOCH.load(Ordering::Relaxed);
     let key = (format!("{epoch}:{qname}"), qt);
@@ -960,47 +1067,18 @@ async fn resolve_qtype_cached(host: &str, qt: u16, dns_cfg: &DnsConfig) -> Vec<I
         let guard = cache.read().await;
         if let Some(entry) = guard.get(&key) {
             if Instant::now() < entry.expires_at {
-                return parse_dns_ip_answers(&entry.response);
+                return classify_upstream_dns_response(&entry.response);
             }
         }
     }
     let Some(query) = build_dns_query(&qname, qt) else {
-        return Vec::new();
+        return DirectDnsResult::Failed;
     };
-    let mut resp = forward_upstream(&query, dns_cfg).await;
-    if !resp.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
-        // Fallback if primary returned NXDOMAIN/0.0.0.0/block: try secondary DoT -> DoH -> Cloudflare DoT -> UDP
-        let mut fallback: Option<Vec<u8>> = None;
-        if !dns_cfg.dot_secondary.trim().is_empty() {
-            let r = forward_dot(&query, &dns_cfg.dot_secondary, &dns_cfg.dot_secondary_sni).await;
-            if r.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
-                fallback = r;
-            }
-        }
-        if fallback.is_none() && !dns_cfg.doh_url.trim().is_empty() {
-            let r = forward_doh(&query, &dns_cfg.doh_url, &dns_cfg.doh_sni).await;
-            if r.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
-                fallback = r;
-            }
-        }
-        if fallback.is_none() {
-            let r = forward_dot(&query, "1.1.1.1:853", "cloudflare-dns.com").await;
-            if r.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
-                fallback = r;
-            }
-        }
-        if fallback.is_none() && dns_cfg.fallback_to_udp {
-            let r = forward_udp_pair(&query, dns_cfg).await;
-            if r.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
-                fallback = r;
-            }
-        }
-        if fallback.is_some() {
-            resp = fallback;
-        }
-    }
-    let Some(r) = resp else {
-        return Vec::new();
+    // Strictly respect the user's configured upstream (e.g. AdGuard DoT).
+    // forward_upstream() already fails over dot_primary -> dot_secondary -> doh_url -> UDP on transport failure.
+    // NEVER fall back to an unconfigured resolver (like 1.1.1.1) when upstream returns 0.0.0.0/::/NXDOMAIN!
+    let Some(r) = forward_upstream(&query, dns_cfg).await else {
+        return DirectDnsResult::Failed;
     };
     if r.len() >= 12 {
         let rcode = r[3] & 0x0F;
@@ -1023,7 +1101,54 @@ async fn resolve_qtype_cached(host: &str, qt: u16, dns_cfg: &DnsConfig) -> Vec<I
             );
         }
     }
-    parse_dns_ip_answers(&r)
+    classify_upstream_dns_response(&r)
+}
+
+async fn resolve_qtype_cached(host: &str, qt: u16, dns_cfg: &DnsConfig) -> Vec<IpAddr> {
+    match resolve_qtype_cached_checked(host, qt, dns_cfg).await {
+        DirectDnsResult::Resolved(ips) => ips,
+        _ => Vec::new(),
+    }
+}
+
+/// Resolves a hostname against the user's configured upstream while distinguishing intentional
+/// ad-block/filter responses (0.0.0.0 / :: / NXDOMAIN) from transport failures.
+pub async fn resolve_host_direct_checked(
+    host: &str,
+    dns_cfg: &DnsConfig,
+    include_v6: bool,
+) -> DirectDnsResult {
+    if include_v6 {
+        let (r4, r6) = tokio::join!(
+            resolve_qtype_cached_checked(host, 1, dns_cfg),
+            resolve_qtype_cached_checked(host, 28, dns_cfg)
+        );
+        // If either A or AAAA was explicitly blocked by upstream (0.0.0.0 / :: / NXDOMAIN) and the other has no usable IPs, treat as blocked!
+        let mut ips = Vec::new();
+        let mut blocked = false;
+        for res in [r4, r6] {
+            match res {
+                DirectDnsResult::Resolved(v) => {
+                    for ip in v {
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                }
+                DirectDnsResult::BlockedByUpstream => blocked = true,
+                DirectDnsResult::Failed => {}
+            }
+        }
+        if !ips.is_empty() {
+            DirectDnsResult::Resolved(ips)
+        } else if blocked {
+            DirectDnsResult::BlockedByUpstream
+        } else {
+            DirectDnsResult::Failed
+        }
+    } else {
+        resolve_qtype_cached_checked(host, 1, dns_cfg).await
+    }
 }
 
 pub async fn resolve_host_direct(host: &str, dns_cfg: &DnsConfig, include_v6: bool) -> Vec<IpAddr> {

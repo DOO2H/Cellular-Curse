@@ -1531,6 +1531,20 @@ fn handle_ipv4_packet(
 
         // Intercept UDP/53 DNS to local Smart DNS (DoT/DoH + AAAA/HTTPS policy)
         if dst_port == 53 && utun_cfg.intercept_dns && dns_enabled {
+            // Strip HTTPS (65) / SVCB (64) for iPhone utun too when QUIC blocking is enabled,
+            // preventing Safari/apps from bypassing AdGuard/utun via ipv6hint, alpn=h3, or ECH.
+            if matches!(origin, PacketOrigin::Utun) && block_quic {
+                if let Some(q) = crate::dns::parse_dns_question(payload) {
+                    if q.qtype == 64 || q.qtype == 65 {
+                        let empty = crate::dns::build_empty_noerror_response(payload);
+                        let resp_ip = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &empty);
+                        if send_reply_ipv4(origin, utun_fd, bpf_fd, &resp_ip, metrics) {
+                            metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                }
+            }
             if matches!(origin, PacketOrigin::HotspotBpf { .. }) {
                 if let Some(q) = crate::dns::parse_dns_question(payload) {
                     if should_strip_hotspot_dns_qtype(
@@ -3704,6 +3718,55 @@ mod tests {
         assert_eq!(rst[6], 6);
         assert_eq!(rst[53], 0x14);
         assert_eq!(ipv6_transport_checksum(gw_v6, client_v6, 6, &rst[40..]), 0);
+    }
+
+
+    #[test]
+    fn upstream_adguard_zero_and_nxdomain_are_blocked_never_fallback() {
+        let query = vec![
+            0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            3, b'a', b'd', b's', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        // AdGuard 0.0.0.0 block -> BlockedByUpstream (MUST NOT fall back to 1.1.1.1 or lookup_host)
+        let adguard_zero = crate::dns::build_a_record_response_ttl(&query, Ipv4Addr::UNSPECIFIED, 30).unwrap();
+        assert_eq!(
+            crate::dns::classify_upstream_dns_response(&adguard_zero),
+            crate::dns::DirectDnsResult::BlockedByUpstream
+        );
+        // AdGuard NXDOMAIN -> BlockedByUpstream
+        let nx = crate::dns::build_nxdomain_response(&query);
+        assert_eq!(
+            crate::dns::classify_upstream_dns_response(&nx),
+            crate::dns::DirectDnsResult::BlockedByUpstream
+        );
+        // SERVFAIL (RCODE=2) -> Failed (eligible for fallback)
+        let mut servfail = query.clone();
+        servfail[2] = 0x81;
+        servfail[3] = 0x82;
+        assert_eq!(
+            crate::dns::classify_upstream_dns_response(&servfail),
+            crate::dns::DirectDnsResult::Failed
+        );
+        // Real IP -> Resolved
+        let valid = crate::dns::build_a_record_response_ttl(&query, Ipv4Addr::new(93, 184, 216, 34), 60).unwrap();
+        assert_eq!(
+            crate::dns::classify_upstream_dns_response(&valid),
+            crate::dns::DirectDnsResult::Resolved(vec![std::net::IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        );
+    }
+
+    #[test]
+    fn hardcoded_doh_blocker_exempts_configured_upstream_sni() {
+        let mut cfg = crate::config::DnsConfig::default();
+        cfg.dot_sni = "dns.adguard-dns.com".to_string();
+        cfg.dot_secondary_sni = "dns.adguard-dns.com".to_string();
+        cfg.doh_sni = "dns.adguard-dns.com".to_string();
+        assert!(!crate::dns::is_hardcoded_doh_domain_for_cfg("dns.adguard-dns.com", &cfg));
+        assert!(crate::dns::is_hardcoded_doh_domain_for_cfg("dns.google", &cfg));
+        assert!(crate::dns::is_hardcoded_doh_domain_for_cfg("cloudflare-dns.com", &cfg));
+        assert!(crate::dns::is_hardcoded_doh_domain_for_cfg("mask.icloud.com", &cfg));
+        assert!(crate::dns::is_hardcoded_doh_domain_for_cfg("doh.dns.apple.com", &cfg));
     }
 
 }

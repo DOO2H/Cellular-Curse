@@ -330,7 +330,7 @@ impl Default for DnsConfig {
             doh_sni: "cloudflare-dns.com".to_string(),
             fallback_to_udp: true,
             serve_stale: true,
-            block_hardcoded_doh: false,
+            block_hardcoded_doh: true,
         }
     }
 }

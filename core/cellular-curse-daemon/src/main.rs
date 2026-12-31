@@ -1337,8 +1337,15 @@ async fn connect_upstream_configured(
             || !include_v6_dns;
         let mut resolved = Vec::new();
         if prefer_direct {
-            let direct_ips = dns::resolve_host_direct(clean_host, &cfg.dns, include_v6_dns).await;
-            resolved.extend(direct_ips.into_iter().map(|ip| SocketAddr::new(ip, target_port)));
+            match dns::resolve_host_direct_checked(clean_host, &cfg.dns, include_v6_dns).await {
+                dns::DirectDnsResult::Resolved(direct_ips) => {
+                    resolved.extend(direct_ips.into_iter().map(|ip| SocketAddr::new(ip, target_port)));
+                }
+                dns::DirectDnsResult::BlockedByUpstream => {
+                    return Err(format!("dns blocked by upstream for {clean_host}"));
+                }
+                dns::DirectDnsResult::Failed => {}
+            }
         }
         if resolved.is_empty() {
             match tokio::time::timeout(
@@ -1685,7 +1692,7 @@ async fn relay_bidirectional(
     }
     if !bypass
         && cfg.dns.block_hardcoded_doh
-        && dns::is_hardcoded_doh_domain(&target_host)
+        && dns::is_hardcoded_doh_domain_for_cfg(&target_host, &cfg.dns)
     {
         ctx.state.write().await.push_log(
             "info",
