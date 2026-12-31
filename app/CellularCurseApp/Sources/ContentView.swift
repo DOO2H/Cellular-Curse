@@ -740,9 +740,29 @@ struct ContentView: View {
                         if let gs = client.snapshot?.game_servers {
                             if gs.flows.isEmpty {
                                 Text("لا توجد اتصالات ألعاب UDP نشطة").foregroundColor(.secondary)
+                            } else {
+                                HStack {
+                                    Text("\(gs.flows.count) سيرفر معروض").font(.caption).foregroundColor(.secondary)
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        Task { await client.gameServerAction(["action": "clear_flows"]) }
+                                    } label: {
+                                        Label("مسح الكل", systemImage: "trash")
+                                            .padding(.horizontal, 12).padding(.vertical, 6)
+                                            .background(Color.red.opacity(0.18))
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption)
+                                }
                             }
                             ForEach(gs.flows) { f in
                                 GameServerCard(flow: f, snapshot: gs, client: client)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        Button(role: .destructive) {
+                                            Task { await client.gameServerAction(["action": "forget_flow", "value": f.server_ip, "client": f.client, "port": String(f.server_port)]) }
+                                        } label: { Label("مسح", systemImage: "trash") }
+                                    }
                             }
                             ForEach(gs.blocks, id: \.self) { b in
                                 HStack {
@@ -1147,6 +1167,15 @@ private struct GameServerCard: View {
                     Label("إعادة ضبط", systemImage: "arrow.counterclockwise")
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(Color.gray.opacity(0.2))
+                        .clipShape(Capsule())
+                }
+                Spacer()
+                Button(role: .destructive) {
+                    Task { await client.gameServerAction(["action": "forget_flow", "value": flow.server_ip, "client": flow.client, "port": String(flow.server_port)]) }
+                } label: {
+                    Label("مسح", systemImage: "trash")
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.red.opacity(0.18))
                         .clipShape(Capsule())
                 }
             }

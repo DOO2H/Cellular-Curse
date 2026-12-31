@@ -397,9 +397,40 @@ pub fn snapshot() -> GameServersSnapshot {
     }
 }
 
+/// Forget displayed flows (all when every filter is None). Returns how many were removed.
+/// Rules are not touched; a flow that keeps sending reappears with fresh counters.
+pub fn forget_flows(client: Option<&str>, server_ip: Option<Ipv4Addr>, server_port: Option<u16>) -> usize {
+    let Ok(mut r) = reg().write() else { return 0 };
+    let before = r.flows.len();
+    r.flows.retain(|(c, ip, port), _| {
+        let m = client.map_or(true, |x| x == c) && server_ip.map_or(true, |x| x == *ip) && server_port.map_or(true, |x| x == *port);
+        !m
+    });
+    before - r.flows.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_flows_one_and_all() {
+        let a: Ipv4Addr = "203.0.113.50".parse().unwrap();
+        let b: Ipv4Addr = "203.0.113.51".parse().unwrap();
+        note_udp_out("iPad", "172.20.10.7", a, 3074, 100, false);
+        note_udp_out("iPad", "172.20.10.7", b, 3074, 100, false);
+        note_udp_out("PS5", "172.20.10.6", a, 9000, 100, false);
+        assert_eq!(forget_flows(Some("172.20.10.7"), Some(a), Some(3074)), 1);
+        let left: Vec<_> = snapshot().flows.into_iter().filter(|f| f.server_ip.starts_with("203.0.113.5")).collect();
+        assert_eq!(left.len(), 2);
+        assert!(forget_flows(None, None, None) >= 2);
+        assert!(snapshot().flows.iter().all(|f| !f.server_ip.starts_with("203.0.113.5")));
+        // flow that keeps sending reappears with fresh counters
+        note_udp_out("iPad", "172.20.10.7", a, 3074, 40, false);
+        let f = snapshot().flows.into_iter().find(|f| f.server_ip == "203.0.113.50").unwrap();
+        assert_eq!(f.bytes_up, 40);
+        forget_flows(None, None, None);
+    }
 
     #[test]
     fn block_normalization_and_matching() {

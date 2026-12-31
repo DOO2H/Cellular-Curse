@@ -3538,6 +3538,10 @@ async fn handle_api_client(
                 up_jitter_mode: String,
                 #[serde(default)]
                 down_jitter_mode: String,
+                #[serde(default)]
+                client: String,
+                #[serde(default, deserialize_with = "de_u32_loose")]
+                port: u32,
             }
             match serde_json::from_str::<GsReq>(&body) {
                 Ok(req) => {
@@ -3577,6 +3581,18 @@ async fn handle_api_client(
                                 let d = gs::normalize_delay(&gs::GameServerDelay { kind: req.kind.clone(), value: req.value.clone(), delay_ms: 0, jitter_ms: 0, jitter_mode: String::new(), direction: String::new(), up_delay_ms: 0, up_jitter_ms: 0, down_delay_ms: 0, down_jitter_ms: 0, up_jitter_mode: String::new(), down_jitter_mode: String::new() }).ok_or("قيمة التأخير غير صالحة")?;
                                 cfg.game_server_delays.retain(|x| !(x.kind == d.kind && x.value == d.value));
                                 Ok("تمت إزالة التأخير".into())
+                            }
+                            "clear_flows" => {
+                                // Display-only; rules untouched.
+                                let n = gs::forget_flows(None, None, None);
+                                Ok(format!("تم مسح {n} من السيرفرات المعروضة"))
+                            }
+                            "forget_flow" => {
+                                let ip = req.value.trim().parse::<std::net::Ipv4Addr>().map_err(|_| "عنوان السيرفر غير صالح")?;
+                                let client = if req.client.trim().is_empty() { None } else { Some(req.client.trim()) };
+                                let port = if req.port > 0 && req.port <= 65535 { Some(req.port as u16) } else { None };
+                                let n = gs::forget_flows(client, Some(ip), port);
+                                Ok(format!("تم مسح {n} من السيرفرات المعروضة"))
                             }
                             _ => Err("إجراء غير معروف".into()),
                         }
