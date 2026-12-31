@@ -1,8 +1,8 @@
-name: Build Cellular Curse v2.6.2 iOS RootHide & Rootless (.deb)
+name: Build Cellular Curse v2.7.0-path2-beta1 iOS RootHide & Rootless (.deb)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, path2-userspace-router ]
   workflow_dispatch:
 
 jobs:
@@ -34,7 +34,7 @@ jobs:
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Cellular-Curse-v2.6.2-iOS-debs
+          name: Cellular-Curse-v2.7.0-path2-beta1-iOS-debs
           path: |
             dist/*.deb
             sileo-repo/

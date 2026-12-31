@@ -246,6 +246,7 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
         <div class="row"><label>اعتراض DNS عبر النفق إلى Smart DNS</label><input type="checkbox" id="utun_intercept_dns"></div>
         <div class="row"><label>تمرير UDP المرتبط بواجهة Uplink</label><input type="checkbox" id="utun_relay_udp"></div>
         <div class="row"><label>إسقاط حزم IPv6 داخل النفق</label><input type="checkbox" id="utun_drop_v6"></div>
+        <div class="row"><label>راوتر الهوتسبوت بمساحة المستخدم (Path-2 على bridge100)<div class="sub">يُمرّر جميع أجهزة الهوتسبوت عبر المحرك الكامل (Anti-DPI/DNS/TTL/التشويش/الحدود) بدون pfctl مع استعادة آمنة لـ ip.forwarding</div></label><input type="checkbox" id="utun_hotspot_router"></div>
         <div class="row"><label>إحصاءات النفق الحية</label><span class="mono sub" id="utunStats">—</span></div>
       </div>
 
@@ -407,7 +408,7 @@ function hydrateForm(cfg){
   document.getElementById('block_quic_udp443').checked=!!cfg.proxy.block_quic_udp443;
   document.getElementById('block_metered_updates').checked=!!cfg.proxy.block_metered_updates;
   document.getElementById('proxyPorts').textContent=`TP:${cfg.proxy.transparent_port} | HTTP:${cfg.proxy.http_proxy_port} | SOCKS5:${cfg.proxy.socks5_port} | DNS:${cfg.dns.listen_port}`;
-  const ut=cfg.utun||{enabled:false,tunnel_ip:'198.18.0.1',peer_ip:'198.18.0.2',mtu:1420,capture_default_route:false,intercept_dns:true,relay_udp:true,drop_ipv6_in_tunnel:false};
+  const ut=cfg.utun||{enabled:false,tunnel_ip:'198.18.0.1',peer_ip:'198.18.0.2',mtu:1420,capture_default_route:false,intercept_dns:true,relay_udp:true,drop_ipv6_in_tunnel:false,hotspot_router_enabled:true};
   document.getElementById('utun_enabled').checked=!!ut.enabled;
   document.getElementById('utun_ip').value=ut.tunnel_ip||'198.18.0.1';
   document.getElementById('utun_peer').value=ut.peer_ip||'198.18.0.2';
@@ -416,6 +417,7 @@ function hydrateForm(cfg){
   document.getElementById('utun_intercept_dns').checked=!!ut.intercept_dns;
   document.getElementById('utun_relay_udp').checked=!!ut.relay_udp;
   document.getElementById('utun_drop_v6').checked=!!ut.drop_ipv6_in_tunnel;
+  document.getElementById('utun_hotspot_router').checked=ut.hotspot_router_enabled!==false;
   document.getElementById('dpi_iphone').checked=!!cfg.antidpi.enabled_iphone;
   document.getElementById('dpi_clients').checked=!!cfg.antidpi.enabled_clients;
   document.getElementById('dpi_mode').value=cfg.antidpi.mode;
@@ -641,7 +643,7 @@ async function refresh(syncForm=false){
     const ub=document.getElementById('utunBadge');
     if(ub){ub.className='pill '+(us.active?'ok':(us.last_error?'danger':'warn'));ub.textContent=us.active?(us.ifname||'نشط'):(us.last_error?'خطأ':'متوقف');}
     const ust=document.getElementById('utunStats');
-    if(ust){ust.textContent=us.active?`${us.ifname} (${us.tunnel_ip}) • RX:${us.packets_rx||0} TX:${us.packets_tx||0} DNS:${us.dns_intercepted||0} TCP:${us.tcp_sessions||0} UDP:${us.udp_sessions||0}`:(us.last_error||'متوقف');}
+    if(ust){ust.textContent=us.active?`${us.ifname} (${us.tunnel_ip}) • RX:${us.packets_rx||0} TX:${us.packets_tx||0} DNS:${us.dns_intercepted||0} TCP:${us.tcp_sessions||0} UDP:${us.udp_sessions||0} • راوتر الهوتسبوت:${us.hotspot_router_active?'نشط':'متوقف'} (عملاء:${us.hotspot_clients_learned||0} HS:${us.hotspot_packets_rx||0}/${us.hotspot_packets_tx||0})`:(us.last_error||'متوقف');}
     document.getElementById('sysInfo').textContent=`${d.capabilities.hw_machine||d.capabilities.target_os} • Uplink: ${d.capabilities.detected_uplink} • ${d.last_pf_message}`;
     const b=document.getElementById('statusBadge');
     if(d.config.safe_standby){b.className='pill warn';b.textContent='Safe-Standby';}else{b.className='pill ok';b.textContent='نشط (Active)';}
@@ -703,7 +705,8 @@ async function applyConfig(){
     capture_default_route:document.getElementById('utun_capture_route').checked,
     intercept_dns:document.getElementById('utun_intercept_dns').checked,
     relay_udp:document.getElementById('utun_relay_udp').checked,
-    drop_ipv6_in_tunnel:document.getElementById('utun_drop_v6').checked
+    drop_ipv6_in_tunnel:document.getElementById('utun_drop_v6').checked,
+    hotspot_router_enabled:document.getElementById('utun_hotspot_router').checked
   };
   currentCfg.antidpi.enabled_iphone=document.getElementById('dpi_iphone').checked;
   currentCfg.antidpi.enabled_clients=document.getElementById('dpi_clients').checked;

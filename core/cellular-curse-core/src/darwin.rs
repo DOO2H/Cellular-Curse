@@ -214,6 +214,7 @@ mod ffi {
             cidr_out: *mut c_char,
             cidr_len: usize,
         ) -> i32;
+        fn np_interface_mac(ifname: *const c_char, mac_out: *mut u8) -> i32;
         fn np_open_bpf_iface(
             ifname: *const c_char,
             buflen_out: *mut i32,
@@ -545,7 +546,18 @@ mod ffi {
         None
     }
 
-    pub fn open_bpf_iface(ifname: &str) -> Result<(i32, usize), i32> {
+    pub fn interface_mac(ifname: &str) -> Option<[u8; 6]> {
+        let c_if = CString::new(ifname).ok()?;
+        let mut mac = [0u8; 6];
+        let ok = unsafe { np_interface_mac(c_if.as_ptr(), mac.as_mut_ptr()) };
+        if ok != 0 { Some(mac) } else { None }
+    }
+
+    pub fn interface_mac(ifname: &str) -> Option<[u8; 6]> {
+    ffi::interface_mac(ifname)
+}
+
+pub fn open_bpf_iface(ifname: &str) -> Result<(i32, usize), i32> {
         let c = CString::new(ifname).map_err(|_| 22)?;
         let mut buflen = 0i32;
         let mut err = 0i32;
@@ -795,6 +807,10 @@ mod ffi {
         None
     }
 
+    pub fn interface_mac(_ifname: &str) -> Option<[u8; 6]> {
+        None
+    }
+
     pub fn open_bpf_iface(_ifname: &str) -> Result<(i32, usize), i32> {
         Err(78)
     }
@@ -988,6 +1004,10 @@ pub fn sc_apply_system_proxy(
     dns_ip: Option<&str>,
 ) -> Result<i32, i32> {
     ffi::sc_apply_system_proxy(enable, proxy_host, http_port, socks_port, pac_url, dns_ip)
+}
+
+pub fn interface_mac(ifname: &str) -> Option<[u8; 6]> {
+    ffi::interface_mac(ifname)
 }
 
 /// Returns the first non-loopback IPv4 address bound to a given interface (e.g. bridge100 -> 172.20.10.1).

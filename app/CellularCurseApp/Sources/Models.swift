@@ -131,6 +131,12 @@ struct UtunStatus: Codable, Equatable {
     var ipv6_dropped: UInt64
     var udp_sessions: Int
     var tcp_sessions: Int
+    var hotspot_router_active: Bool
+    var hotspot_packets_rx: UInt64
+    var hotspot_packets_tx: UInt64
+    var hotspot_clients_learned: Int
+    var ip_forwarding_disabled: Bool
+    var panics_recovered: UInt64
     var last_error: String
 
     init(
@@ -150,6 +156,12 @@ struct UtunStatus: Codable, Equatable {
         ipv6_dropped: UInt64 = 0,
         udp_sessions: Int = 0,
         tcp_sessions: Int = 0,
+        hotspot_router_active: Bool = false,
+        hotspot_packets_rx: UInt64 = 0,
+        hotspot_packets_tx: UInt64 = 0,
+        hotspot_clients_learned: Int = 0,
+        ip_forwarding_disabled: Bool = false,
+        panics_recovered: UInt64 = 0,
         last_error: String = ""
     ) {
         self.active = active
@@ -168,6 +180,12 @@ struct UtunStatus: Codable, Equatable {
         self.ipv6_dropped = ipv6_dropped
         self.udp_sessions = udp_sessions
         self.tcp_sessions = tcp_sessions
+        self.hotspot_router_active = hotspot_router_active
+        self.hotspot_packets_rx = hotspot_packets_rx
+        self.hotspot_packets_tx = hotspot_packets_tx
+        self.hotspot_clients_learned = hotspot_clients_learned
+        self.ip_forwarding_disabled = ip_forwarding_disabled
+        self.panics_recovered = panics_recovered
         self.last_error = last_error
     }
 
@@ -189,6 +207,12 @@ struct UtunStatus: Codable, Equatable {
         ipv6_dropped = try c.decodeIfPresent(UInt64.self, forKey: .ipv6_dropped) ?? 0
         udp_sessions = try c.decodeIfPresent(Int.self, forKey: .udp_sessions) ?? 0
         tcp_sessions = try c.decodeIfPresent(Int.self, forKey: .tcp_sessions) ?? 0
+        hotspot_router_active = try c.decodeIfPresent(Bool.self, forKey: .hotspot_router_active) ?? false
+        hotspot_packets_rx = try c.decodeIfPresent(UInt64.self, forKey: .hotspot_packets_rx) ?? 0
+        hotspot_packets_tx = try c.decodeIfPresent(UInt64.self, forKey: .hotspot_packets_tx) ?? 0
+        hotspot_clients_learned = try c.decodeIfPresent(Int.self, forKey: .hotspot_clients_learned) ?? 0
+        ip_forwarding_disabled = try c.decodeIfPresent(Bool.self, forKey: .ip_forwarding_disabled) ?? false
+        panics_recovered = try c.decodeIfPresent(UInt64.self, forKey: .panics_recovered) ?? 0
         last_error = try c.decodeIfPresent(String.self, forKey: .last_error) ?? ""
     }
 }
@@ -202,6 +226,7 @@ struct UtunConfig: Codable, Equatable {
     var intercept_dns: Bool
     var relay_udp: Bool
     var drop_ipv6_in_tunnel: Bool
+    var hotspot_router_enabled: Bool
 
     init(
         enabled: Bool = false,
@@ -211,7 +236,8 @@ struct UtunConfig: Codable, Equatable {
         capture_default_route: Bool = false,
         intercept_dns: Bool = true,
         relay_udp: Bool = true,
-        drop_ipv6_in_tunnel: Bool = false
+        drop_ipv6_in_tunnel: Bool = false,
+        hotspot_router_enabled: Bool = true
     ) {
         self.enabled = enabled
         self.tunnel_ip = tunnel_ip
@@ -221,6 +247,7 @@ struct UtunConfig: Codable, Equatable {
         self.intercept_dns = intercept_dns
         self.relay_udp = relay_udp
         self.drop_ipv6_in_tunnel = drop_ipv6_in_tunnel
+        self.hotspot_router_enabled = hotspot_router_enabled
     }
 
     init(from decoder: Decoder) throws {
@@ -233,6 +260,7 @@ struct UtunConfig: Codable, Equatable {
         intercept_dns = try c.decodeIfPresent(Bool.self, forKey: .intercept_dns) ?? true
         relay_udp = try c.decodeIfPresent(Bool.self, forKey: .relay_udp) ?? true
         drop_ipv6_in_tunnel = try c.decodeIfPresent(Bool.self, forKey: .drop_ipv6_in_tunnel) ?? false
+        hotspot_router_enabled = try c.decodeIfPresent(Bool.self, forKey: .hotspot_router_enabled) ?? true
     }
 }
 

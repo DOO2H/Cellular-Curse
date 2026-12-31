@@ -191,6 +191,9 @@ struct ContentView: View {
                                     .font(.caption2.monospaced())
                                     .foregroundColor(.blue)
                                 Text("RX: \(snap.utun_status.packets_rx) pkt • TX: \(snap.utun_status.packets_tx) pkt • DNS: \(snap.utun_status.dns_intercepted) • TCP: \(snap.utun_status.tcp_sessions) • UDP: \(snap.utun_status.udp_sessions)")
+                                Text("راوتر الهوتسبوت (Path-2): \(snap.utun_status.hotspot_router_active ? "نشط" : "متوقف") • أجهزة: \(snap.utun_status.hotspot_clients_learned) • HS RX/TX: \(snap.utun_status.hotspot_packets_rx)/\(snap.utun_status.hotspot_packets_tx)")
+                                    .font(.caption2)
+                                    .foregroundStyle(snap.utun_status.hotspot_router_active ? .green : .secondary)
                                     .font(.caption2.monospaced())
                                     .foregroundColor(.secondary)
                             } else if !snap.utun_status.last_error.isEmpty {
@@ -578,6 +581,7 @@ struct ContentView: View {
                         Toggle("اعتراض DNS عبر النفق إلى Smart DNS", isOn: cfgBinding.utun.intercept_dns)
                         Toggle("تمرير UDP عبر واجهة Uplink", isOn: cfgBinding.utun.relay_udp)
                         Toggle("إسقاط IPv6 داخل النفق", isOn: cfgBinding.utun.drop_ipv6_in_tunnel)
+                        Toggle("راوتر الهوتسبوت بمساحة المستخدم (Path-2)", isOn: cfgBinding.utun.hotspot_router_enabled)
                         HStack {
                             Text("عنوان النفق")
                             Spacer()

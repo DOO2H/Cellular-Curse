@@ -104,53 +104,9 @@ pub fn recommended_mss(base_mtu: u16, is_ipv6: bool) -> i32 {
     mtu.saturating_sub(overhead).max(536) as i32
 }
 
-/// Extract SNI hostname from a TLS ClientHello record if present.
+/// Extract SNI hostname from a TLS ClientHello record if present (unified with antidpi::parse_tls_client_hello_sni).
 pub fn extract_tls_sni(record: &[u8]) -> Option<String> {
-    if record.len() < 43 || record[0] != 0x16 || record[5] != 0x01 {
-        return None;
-    }
-    let mut pos = 43; // 5 (record hdr) + 4 (handshake hdr) + 2 (version) + 32 (random)
-    if pos >= record.len() {
-        return None;
-    }
-    let sid_len = record[pos] as usize;
-    pos += 1 + sid_len;
-    if pos + 2 > record.len() {
-        return None;
-    }
-    let cs_len = u16::from_be_bytes([record[pos], record[pos + 1]]) as usize;
-    pos += 2 + cs_len;
-    if pos >= record.len() {
-        return None;
-    }
-    let comp_len = record[pos] as usize;
-    pos += 1 + comp_len;
-    if pos + 2 > record.len() {
-        return None;
-    }
-    let ext_total = u16::from_be_bytes([record[pos], record[pos + 1]]) as usize;
-    pos += 2;
-    let ext_end = (pos + ext_total).min(record.len());
-    while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([record[pos], record[pos + 1]]);
-        let ext_len = u16::from_be_bytes([record[pos + 2], record[pos + 3]]) as usize;
-        pos += 4;
-        if pos + ext_len > ext_end {
-            break;
-        }
-        if ext_type == 0x0000 && ext_len >= 5 {
-            let name_type = record[pos + 2];
-            let name_len = u16::from_be_bytes([record[pos + 3], record[pos + 4]]) as usize;
-            if name_type == 0x00 && 5 + name_len <= ext_len {
-                let sni_bytes = &record[pos + 5..pos + 5 + name_len];
-                if let Ok(host) = std::str::from_utf8(sni_bytes) {
-                    return Some(host.to_string());
-                }
-            }
-        }
-        pos += ext_len;
-    }
-    None
+    crate::antidpi::parse_tls_client_hello_sni(record).map(|info| info.hostname)
 }
 
 /// Plan randomized segment ranges across an initial handshake payload to defeat static DPI signatures.

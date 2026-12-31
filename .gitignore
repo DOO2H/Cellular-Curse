@@ -1,0 +1,5 @@
+/target/
+/dist/
+/build-stage-*/
+/sileo-repo/
+.DS_Store

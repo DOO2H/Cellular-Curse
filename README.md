@@ -1,3 +1,40 @@
+## Path-2 Userspace Hotspot Router Branch (`path2-userspace-router`)
+
+> **Experimental Beta (`v2.7.0-path2-beta1`)** — Built purely additively on top of `main` (`v2.6.2`). The iPhone's own `utun` tunnel path and all phone features remain 100% unchanged.
+
+### What This Branch Adds
+- **Userspace Software Router for Hotspot Clients (`bridge100`) without `pfctl`**:
+  - Opens one unified BPF read/write descriptor on `bridge100` (`BIOCSETIF`, `BIOCIMMEDIATE`, `BIOCSHDRCMPLT=1`, `BIOCSSEESENT=0`) with passive ARP learning and strict anti-loop filtering (`src_mac != gw_mac`, `src_ip != gw_ip`, subnet check).
+  - Feeds routed hotspot-client IPv4 packets (TCP, UDP, DNS, ICMP) into the **same** session/NAT/SOCKS5 engine keyed by full `client_ip`, giving connected hotspot devices full feature parity: Anti-DPI, Obfuscation, custom `clients_ttl`, Smart DNS (DoT/DoH), QUIC/UDP-443 blocking, NAT64, per-device TokenBucket rate limiting, domain/device policies, GeoIP, and live stats.
+  - Leaves gateway-local services (DHCP, dashboard on port 8899, local ARP) untouched for the iOS kernel.
+- **Crash-Safe `net.inet.ip.forwarding` Management (Fail-Open)**:
+  - Persists a dirty-state flag to disk *before* setting `net.inet.ip.forwarding=0`, restores `=1` on stop/reconfigure/SIGTERM/drop, and automatically recovers `=1` on launchd KeepAlive restart if a previous run crashed.
+- **Review Fixes Applied**:
+  - Fixed XNU `SIOCSIFINFO_FLAGS` ioctl constant in `darwin_net.c` (`104` -> `87`, verified against Apple XNU `xnu-8796.141.3` / iOS 16.6 `bsd/netinet6/in6_var.h`).
+  - Switched `[profile.release]` from `panic = "abort"` to `panic = "unwind"` with per-packet/per-flow `catch_unwind` isolation.
+  - Unified TLS SNI parsing (`obfuscation::extract_tls_sni` delegates to `antidpi::parse_tls_client_hello_sni`) and unified MTU/MSS clamping (`compute_effective_mss`).
+  - Added UI toggle in both the Arabic Web Dashboard and the SwiftUI iOS App.
+
+---
+
+## فرع راوتر الهوتسبوت بمساحة المستخدم — الطريق الثاني (`path2-userspace-router`)
+
+> **نسخة تجريبية (`v2.7.0-path2-beta1`)** — إضافة بحتة على `main` (`v2.6.2`) دون أي تغيير على مسار الآيفون نفسه عبر نفق `utun` أو أي ميزة من ميزات الآيفون.
+
+### ما يضيفه هذا الفرع
+- **راوتر برمجي في مساحة المستخدم لأجهزة الهوتسبوت (`bridge100`) بدون `pfctl`**:
+  - فتح مقبس BPF موحّد للقراءة والكتابة على `bridge100` مع تعلم جدول ARP وفلتر منع الحلقات (`anti-loop`).
+  - تمرير حزم أجهزة الهوتسبوت (TCP/UDP/DNS/ICMP) عبر نفس المحرك المشترك مع الحفاظ على عنوان العميل `client_ip`، مما يمنح الأجهزة المتصلة كل ميزات الأداة: تخطي الفحص العميق (Anti-DPI)، التشويش، TTL مخصص للأجهزة، Smart DNS (DoT/DoH)، حجب QUIC (UDP/443)، NAT64، حدود السرعة لكل جهاز، السياسات، والإحصاءات الحية.
+  - ترك الخدمات المحلية للبوابة (DHCP ولوحة التحكم 8899 وARP المحلي) لنواة النظام بدون أي تعارض.
+- **إدارة آمنة لـ `net.inet.ip.forwarding` (وضع Fail-Open)**:
+  - حفظ ملف حالة على القرص *قبل* تعطيل التوجيه النواتي، واستعادته تلقائياً عند الإيقاف أو إعادة التشغيل أو أي تعطل مفاجئ عبر `launchd KeepAlive`.
+- **إصلاحات المراجعة المطبّقة**:
+  - تصحيح ثابت ioctl `SIOCSIFINFO_FLAGS` في `darwin_net.c` من `104` إلى `87` (موثّق من كود XNU `xnu-8796.141.3` لنظام iOS 16.6).
+  - تغيير `panic = "unwind"` مع عزل الـ panics لكل حزمة وجلسة عبر `catch_unwind`.
+  - توحيد محلل TLS SNI وحساب MSS/MTU، وإضافة زر تفعيل/تعطيل في لوحة الويب وتطبيق SwiftUI.
+
+---
+
 # Cellular Curse
 
 A jailbreak networking suite for iOS (Dopamine roothide and rootless), written in Rust with a SwiftUI companion app. It runs a local daemon that manages DNS, routing, firewall rules and traffic for the iPhone and for devices connected through its Personal Hotspot, and exposes controls through the app, a web dashboard and a command-line tool.

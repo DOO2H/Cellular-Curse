@@ -93,3 +93,4 @@ capture_default_route = true
 intercept_dns = true
 relay_udp = true
 drop_ipv6_in_tunnel = false
+hotspot_router_enabled = true

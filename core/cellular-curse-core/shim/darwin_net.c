@@ -4,6 +4,9 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#ifdef __APPLE__
+#include <net/if_dl.h>
+#endif
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -137,7 +140,7 @@ struct np_in6_ndireq {
 };
 
 #define NP_SIOCGIFINFO_IN6   _IOWR('i', 76, struct np_in6_ndireq)
-#define NP_SIOCSIFINFO_FLAGS _IOWR('i', 104, struct np_in6_ndireq)
+#define NP_SIOCSIFINFO_FLAGS _IOWR('i', 87, struct np_in6_ndireq)
 
 struct np_utun_probe {
     int32_t ok;
@@ -1502,4 +1505,39 @@ int32_t np_bpf_write(int32_t fd, const uint8_t *buf, size_t len, int32_t *err_ou
         return -1;
     }
     return (int32_t)n;
+}
+
+int32_t np_interface_mac(const char *ifname, uint8_t mac_out[6]) {
+    if (ifname == NULL || ifname[0] == '\0' || mac_out == NULL) {
+        return 0;
+    }
+#ifdef __APPLE__
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || ifap == NULL) {
+        return 0;
+    }
+    int32_t found = 0;
+    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_name == NULL || ifa->ifa_addr == NULL) {
+            continue;
+        }
+        if (strcmp(ifa->ifa_name, ifname) != 0) {
+            continue;
+        }
+        if (ifa->ifa_addr->sa_family == AF_LINK) {
+            const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)ifa->ifa_addr;
+            if (sdl->sdl_alen == 6) {
+                memcpy(mac_out, LLADDR(sdl), 6);
+                found = 1;
+                break;
+            }
+        }
+    }
+    freeifaddrs(ifap);
+    return found;
+#else
+    (void)ifname;
+    (void)mac_out;
+    return 0;
+#endif
 }

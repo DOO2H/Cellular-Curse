@@ -134,6 +134,18 @@ pub struct UtunStatus {
     pub udp_sessions: usize,
     #[serde(default)]
     pub tcp_sessions: usize,
+    #[serde(default)]
+    pub hotspot_router_active: bool,
+    #[serde(default)]
+    pub hotspot_packets_rx: u64,
+    #[serde(default)]
+    pub hotspot_packets_tx: u64,
+    #[serde(default)]
+    pub hotspot_clients_learned: usize,
+    #[serde(default)]
+    pub ip_forwarding_disabled: bool,
+    #[serde(default)]
+    pub panics_recovered: u64,
     pub last_error: String,
 }
 

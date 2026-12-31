@@ -198,8 +198,20 @@ async fn main() {
         let _ = darwin::keep_awake_set(true);
     }
 
+    // Dead-man's switch recovery: if a previous crash left net.inet.ip.forwarding=0, restore =1 immediately
+    let recovered_fwd = utun::recover_forwarding_if_dirty();
+
     let mut initial_state = RuntimeState::new();
     initial_state.device_policies = cfg.device_policies.clone();
+    if recovered_fwd {
+        initial_state.push_log(
+            "warn",
+            "utun",
+            "forwarding-recovery",
+            "تمت استعادة net.inet.ip.forwarding=1 تلقائياً بعد إغلاق غير متوقع",
+            "تم العثور على ملف حالة راوتر الهوتسبوت من تشغيل سابق فتمت إعادة تفعيل التوجيه النواتي فوراً (fail-open).",
+        );
+    }
     initial_state.push_log(
         "info",
         "system",
@@ -302,8 +314,10 @@ async fn main() {
                         protocol: format!("L3/MTU {}", us.mtu),
                         active: us.active,
                         detail: format!(
-                            "Uplink: {} | RX: {} pkt | TX: {} pkt | DNS: {} | TCP: {} | UDP: {}",
-                            us.uplink_iface, us.packets_rx, us.packets_tx, us.dns_intercepted, us.tcp_sessions, us.udp_sessions
+                            "Uplink: {} | RX: {} pkt | TX: {} pkt | DNS: {} | TCP: {} | UDP: {} | Hotspot Router: {} (عملاء: {}, HS RX/TX: {}/{})",
+                            us.uplink_iface, us.packets_rx, us.packets_tx, us.dns_intercepted, us.tcp_sessions, us.udp_sessions,
+                            if us.hotspot_router_active { "نشط" } else { "متوقف" },
+                            us.hotspot_clients_learned, us.hotspot_packets_rx, us.hotspot_packets_tx
                         ),
                         connections_served: us.packets_rx,
                     });

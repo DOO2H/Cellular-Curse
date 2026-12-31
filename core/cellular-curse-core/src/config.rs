@@ -346,6 +346,8 @@ pub struct UtunConfig {
     pub intercept_dns: bool,
     pub relay_udp: bool,
     pub drop_ipv6_in_tunnel: bool,
+    /// Path-2 userspace software router on bridge100 (disables net.inet.ip.forwarding safely while active)
+    pub hotspot_router_enabled: bool,
 }
 
 impl Default for UtunConfig {
@@ -359,6 +361,7 @@ impl Default for UtunConfig {
             intercept_dns: true,
             relay_udp: true,
             drop_ipv6_in_tunnel: false,
+            hotspot_router_enabled: true,
         }
     }
 }
