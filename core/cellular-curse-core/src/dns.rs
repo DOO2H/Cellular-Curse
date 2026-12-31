@@ -853,6 +853,28 @@ pub async fn run_smart_dns_server(
                 return;
             }
 
+            // Local CDN DNS: PlayStation/Epic download hosts -> carrier DNS (nearest edge).
+            // Runs AFTER adblock / DoH / rules / metered / AAAA-HTTPS stripping above, so the
+            // filter order is preserved; only the upstream resolver changes.
+            if crate::local_cdn::cfg_matches(&cfg_now, &q.qname) {
+                let dns_cfg = cfg_now.dns.clone();
+                let qn = q.qname.clone();
+                let qt = q.qtype;
+                let query_up = query.clone();
+                if let Some(mut resp) = crate::local_cdn::resolve_local_or_upstream(&query, &qn, qt, move || async move {
+                    forward_upstream(&query_up, &dns_cfg).await
+                })
+                .await
+                {
+                    if resp.len() >= 2 && query.len() >= 2 {
+                        resp[0] = query[0];
+                        resp[1] = query[1];
+                    }
+                    let _ = sock_clone.send_to(&resp, peer).await;
+                }
+                return;
+            }
+
             let epoch = DNS_CACHE_EPOCH.load(Ordering::Relaxed);
             let key = (format!("{epoch}:{}", q.qname), q.qtype);
             let mut stale_candidate: Option<Vec<u8>> = None;

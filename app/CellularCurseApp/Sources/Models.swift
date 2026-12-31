@@ -418,6 +418,8 @@ struct DaemonSnapshot: Codable {
     var ipv6_status: Ipv6EnforcementStatus
     var utun_status: UtunStatus
     var adblock: AdBlockSnapshot
+    var local_cdn_dns: LocalCdnStatus?
+    var game_servers: GameServersSnapshot?
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -442,6 +444,8 @@ struct DaemonSnapshot: Codable {
         ipv6_status = try c.decodeIfPresent(Ipv6EnforcementStatus.self, forKey: .ipv6_status) ?? Ipv6EnforcementStatus()
         utun_status = try c.decodeIfPresent(UtunStatus.self, forKey: .utun_status) ?? UtunStatus()
         adblock = try c.decodeIfPresent(AdBlockSnapshot.self, forKey: .adblock) ?? AdBlockSnapshot()
+        local_cdn_dns = try c.decodeIfPresent(LocalCdnStatus.self, forKey: .local_cdn_dns)
+        game_servers = try c.decodeIfPresent(GameServersSnapshot.self, forKey: .game_servers)
     }
 }
 
@@ -694,6 +698,8 @@ struct DnsConfig: Codable, Equatable {
     var fallback_to_udp: Bool
     var serve_stale: Bool
     var block_hardcoded_doh: Bool
+    var local_cdn_dns_enabled: Bool
+    var local_dns_domains: [String]
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -711,6 +717,8 @@ struct DnsConfig: Codable, Equatable {
         fallback_to_udp = try c.decodeIfPresent(Bool.self, forKey: .fallback_to_udp) ?? true
         serve_stale = try c.decodeIfPresent(Bool.self, forKey: .serve_stale) ?? true
         block_hardcoded_doh = try c.decodeIfPresent(Bool.self, forKey: .block_hardcoded_doh) ?? false
+        local_cdn_dns_enabled = try c.decodeIfPresent(Bool.self, forKey: .local_cdn_dns_enabled) ?? true
+        local_dns_domains = try c.decodeIfPresent([String].self, forKey: .local_dns_domains) ?? []
     }
 }
 
@@ -738,6 +746,9 @@ struct CellularCurseConfig: Codable, Equatable {
     var rules: [String: HostRule]
     var device_policies: [String: DevicePolicy]
     var bypass_domains: [String]
+    var game_server_blocks: [GameServerRule]
+    var game_server_limits: [GameServerLimitRule]
+    var game_server_delays: [GameServerDelayRule]
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -757,6 +768,9 @@ struct CellularCurseConfig: Codable, Equatable {
         rules = try c.decodeIfPresent([String: HostRule].self, forKey: .rules) ?? [:]
         device_policies = try c.decodeIfPresent([String: DevicePolicy].self, forKey: .device_policies) ?? [:]
         bypass_domains = try c.decodeIfPresent([String].self, forKey: .bypass_domains) ?? []
+        game_server_blocks = try c.decodeIfPresent([GameServerRule].self, forKey: .game_server_blocks) ?? []
+        game_server_limits = try c.decodeIfPresent([GameServerLimitRule].self, forKey: .game_server_limits) ?? []
+        game_server_delays = try c.decodeIfPresent([GameServerDelayRule].self, forKey: .game_server_delays) ?? []
     }
 }
 
@@ -766,4 +780,71 @@ struct ApiActionResponse: Codable {
     var message: String?
     var last_pf_message: String?
     var config: CellularCurseConfig?
+}
+
+struct LocalCdnStatus: Codable, Equatable {
+    var enabled: Bool
+    var carrier_dns_servers: [String]
+    var carrier_dns_source: String
+    var local_resolved_queries: UInt64
+    var fallback_upstream_queries: UInt64
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        carrier_dns_servers = try c.decodeIfPresent([String].self, forKey: .carrier_dns_servers) ?? []
+        carrier_dns_source = try c.decodeIfPresent(String.self, forKey: .carrier_dns_source) ?? ""
+        local_resolved_queries = try c.decodeIfPresent(UInt64.self, forKey: .local_resolved_queries) ?? 0
+        fallback_upstream_queries = try c.decodeIfPresent(UInt64.self, forKey: .fallback_upstream_queries) ?? 0
+    }
+}
+
+struct GameServerRule: Codable, Equatable, Hashable {
+    var kind: String
+    var value: String
+}
+struct GameServerLimitRule: Codable, Equatable, Hashable {
+    var kind: String
+    var value: String
+    var download_bps: UInt64?
+    var upload_bps: UInt64?
+}
+struct GameServerDelayRule: Codable, Equatable, Hashable {
+    var kind: String
+    var value: String
+    var delay_ms: UInt32?
+    var jitter_ms: UInt32?
+    var jitter_mode: String?
+    var direction: String?
+    var up_delay_ms: UInt32?
+    var up_jitter_ms: UInt32?
+    var down_delay_ms: UInt32?
+    var down_jitter_ms: UInt32?
+}
+struct GameFlowView: Codable, Equatable, Identifiable {
+    var id: String { client + "|" + server }
+    var device: String
+    var client: String
+    var server: String
+    var server_ip: String
+    var server_port: UInt16
+    var country_code: String
+    var country_ar: String
+    var packets: UInt64
+    var bytes: UInt64
+    var latency_ms: Double?
+    var blocked: Bool
+}
+struct GameServersSnapshot: Codable, Equatable {
+    var flows: [GameFlowView]
+    var blocks: [GameServerRule]
+    var limits: [GameServerLimitRule]
+    var delays: [GameServerDelayRule]
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        flows = try c.decodeIfPresent([GameFlowView].self, forKey: .flows) ?? []
+        blocks = try c.decodeIfPresent([GameServerRule].self, forKey: .blocks) ?? []
+        limits = try c.decodeIfPresent([GameServerLimitRule].self, forKey: .limits) ?? []
+        delays = try c.decodeIfPresent([GameServerDelayRule].self, forKey: .delays) ?? []
+    }
 }

@@ -32,6 +32,15 @@ struct ContentView: View {
     @State private var activeLimitTarget: LimitTarget?
 
     // Rules form
+    @State private var newLocalDnsDomain = ""
+    @State private var gsValue = ""
+    @State private var gsKind = "ip"
+    @State private var gsDl = "0"
+    @State private var gsUl = "0"
+    @State private var gsDelay = "0"
+    @State private var gsJitter = "0"
+    @State private var gsJitterMode = "uniform"
+    @State private var gsDirection = "both"
     @State private var ruleTarget = ""
     @State private var ruleDlText = ""
     @State private var ruleDlUnit: SpeedUnit = .kbps
@@ -726,6 +735,25 @@ struct ContentView: View {
                         Toggle("QoS وأولوية ACK", isOn: cfgBinding.performance.priority_qos)
                     }
 
+                    Section("سيرفرات الألعاب") {
+                        if let gs = client.snapshot?.game_servers {
+                            if gs.flows.isEmpty {
+                                Text("لا توجد اتصالات ألعاب UDP نشطة").foregroundColor(.secondary)
+                            }
+                            ForEach(gs.flows) { f in
+                                GameServerCard(flow: f, snapshot: gs, client: client)
+                            }
+                            ForEach(gs.blocks, id: \.self) { b in
+                                HStack {
+                                    Text("محظور: \(b.kind) \(b.value)").font(.caption)
+                                    Spacer()
+                                    Button("إلغاء") { Task { await client.gameServerAction(["action": "unblock", "kind": b.kind, "value": b.value]) } }.buttonStyle(.borderless)
+                                }
+                            }
+                        } else {
+                            Text("بانتظار البيانات…").foregroundColor(.secondary)
+                        }
+                    }
                     Section("Smart DNS ولوحة LAN") {
                         Toggle("تفعيل Smart DNS المحلي", isOn: cfgBinding.dns.enabled)
                         Picker("بروتوكول DNS", selection: cfgBinding.dns.upstream_mode) {
@@ -735,6 +763,31 @@ struct ContentView: View {
                         }
                         Toggle("الرجوع الآمن لـ UDP", isOn: cfgBinding.dns.fallback_to_udp)
                         Toggle("حظر DoH المدمج", isOn: cfgBinding.dns.block_hardcoded_doh)
+                        Toggle("DNS محلي لخوادم التنزيل القريبة (PlayStation / Fortnite)", isOn: cfgBinding.dns.local_cdn_dns_enabled)
+                        if let lcd = client.snapshot?.local_cdn_dns {
+                            Text("DNS المشغّل: \(lcd.carrier_dns_servers.isEmpty ? "لم يُعثر عليه — يُستخدم DNS المشفّر" : lcd.carrier_dns_servers.joined(separator: ", ")) • استعلامات محلية: \(lcd.local_resolved_queries) • رجوع للمشفّر: \(lcd.fallback_upstream_queries)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        TextField("نطاق جديد (مثال: *.ea.com)", text: $newLocalDnsDomain)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        Button("إضافة نطاق إلى قائمة DNS المحلي") {
+                            let d = newLocalDnsDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if !d.isEmpty && !cfgBinding.wrappedValue.dns.local_dns_domains.contains(d) {
+                                cfgBinding.wrappedValue.dns.local_dns_domains.append(d)
+                            }
+                            newLocalDnsDomain = ""
+                        }
+                        ForEach(cfgBinding.wrappedValue.dns.local_dns_domains, id: \.self) { dom in
+                            HStack {
+                                Text(dom).font(.caption.monospaced())
+                                Spacer()
+                                Button(role: .destructive) {
+                                    cfgBinding.wrappedValue.dns.local_dns_domains.removeAll { $0 == dom }
+                                } label: { Image(systemName: "minus.circle") }
+                            }
+                        }
                         Toggle("فتح اللوحة عبر LAN", isOn: cfgBinding.ui.allow_lan_dashboard)
                     }
 
@@ -1031,5 +1084,116 @@ private struct LiveSpeedSheet: View {
         guard !clean.isEmpty, let v = Double(clean), v > 0 else { return nil }
         let raw = UInt64((v * Double(unit.rawValue)).rounded())
         return min(max(raw, 1), 50 * 1024 * 1024)
+    }
+}
+
+
+private struct GameServerCard: View {
+    let flow: GameFlowView
+    let snapshot: GameServersSnapshot
+    @ObservedObject var client: CellularCurseClient
+    @State private var showControls = false
+    @State private var dlKb = 0.0
+    @State private var ulKb = 0.0
+    @State private var upDelay = 0.0
+    @State private var upJitter = 0.0
+    @State private var downDelay = 0.0
+    @State private var downJitter = 0.0
+    @State private var upMode = "uniform"
+    @State private var downMode = "uniform"
+
+    private var pingColor: Color {
+        guard let ms = flow.latency_ms else { return .secondary }
+        if ms < 50 { return .green }
+        if ms < 100 { return .yellow }
+        return .red
+    }
+    private func flag(_ cc: String) -> String {
+        let cc = cc.uppercased()
+        guard cc.count == 2, cc != "IN", let a = cc.unicodeScalars.first, let b = cc.unicodeScalars.dropFirst().first, a.value >= 65, b.value >= 65 else { return "🌐" }
+        return String(String.UnicodeScalarView([UnicodeScalar(0x1F1E6 + a.value - 65)!, UnicodeScalar(0x1F1E6 + b.value - 65)!]))
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(flag(flow.country_code)).font(.title)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(flow.server).font(.subheadline.monospaced())
+                    Text("\(flow.country_ar) (\(flow.country_code)) • \(flow.device)").font(.caption).foregroundColor(.secondary)
+                }
+                Spacer()
+                Text(flow.latency_ms.map { String(format: "%.0f ms", $0) } ?? "—")
+                    .font(.caption.bold())
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(pingColor.opacity(0.2))
+                    .foregroundColor(pingColor)
+                    .clipShape(Capsule())
+            }
+            HStack {
+                Text("↑ \((flow.bytes_up ?? 0) / 1024) KB")
+                Text("↓ \((flow.bytes_down ?? 0) / 1024) KB")
+                Text("حزم \(flow.packets)")
+                if flow.blocked { Text("محظور").foregroundColor(.red) }
+            }.font(.caption)
+            HStack {
+                Button("التحكم") { showControls.toggle() }
+                Button("إعادة ضبط") {
+                    Task {
+                        await client.gameServerAction(["action": "unblock", "kind": "ip", "value": flow.server_ip])
+                        await client.gameServerAction(["action": "remove_limit", "kind": "ip", "value": flow.server_ip])
+                        await client.gameServerAction(["action": "remove_delay", "kind": "ip", "value": flow.server_ip])
+                    }
+                }
+            }.buttonStyle(.borderless).font(.caption)
+            if showControls {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("الحظر").font(.caption.bold())
+                    HStack {
+                        Button("حظر السيرفر") { Task { await client.gameServerAction(["action": "block", "kind": "ip", "value": flow.server_ip]) } }
+                        Button("حظر الدولة \(flow.country_code)") { Task { await client.gameServerAction(["action": "block", "kind": "country", "value": flow.country_code]) } }
+                    }
+                    HStack {
+                        Button("إلغاء حظر السيرفر") { Task { await client.gameServerAction(["action": "unblock", "kind": "ip", "value": flow.server_ip]) } }
+                        Button("إلغاء حظر الدولة") { Task { await client.gameServerAction(["action": "unblock", "kind": "country", "value": flow.country_code]) } }
+                    }
+                    Text("حدود السرعة").font(.caption.bold())
+                    Stepper("تنزيل \(Int(dlKb)) KB/s", value: $dlKb, in: 0...100000, step: 16)
+                    Stepper("رفع \(Int(ulKb)) KB/s", value: $ulKb, in: 0...100000, step: 16)
+                    HStack {
+                        Button("تطبيق الحد") {
+                            Task { await client.gameServerAction(["action": "limit", "kind": "ip", "value": flow.server_ip, "download_bps": String(UInt64(dlKb) * 1024), "upload_bps": String(UInt64(ulKb) * 1024)]) }
+                        }
+                        Button("إزالة الحد") { Task { await client.gameServerAction(["action": "remove_limit", "kind": "ip", "value": flow.server_ip]) } }
+                    }
+                    Text("تأخير وتذبذب الرفع").font(.caption.bold())
+                    Stepper("تأخير الرفع \(Int(upDelay)) ms", value: $upDelay, in: 0...500, step: 5)
+                    Slider(value: $upDelay, in: 0...500, step: 1)
+                    Stepper("تذبذب الرفع \(Int(upJitter)) ms", value: $upJitter, in: 0...500, step: 5)
+                    Picker("نمط تذبذب الرفع", selection: $upMode) {
+                        Text("منتظم").tag("uniform"); Text("غاوسي").tag("gaussian"); Text("دفعات").tag("burst")
+                    }
+                    Text("تأخير وتذبذب التنزيل").font(.caption.bold())
+                    Stepper("تأخير التنزيل \(Int(downDelay)) ms", value: $downDelay, in: 0...500, step: 5)
+                    Slider(value: $downDelay, in: 0...500, step: 1)
+                    Stepper("تذبذب التنزيل \(Int(downJitter)) ms", value: $downJitter, in: 0...500, step: 5)
+                    Picker("نمط تذبذب التنزيل", selection: $downMode) {
+                        Text("منتظم").tag("uniform"); Text("غاوسي").tag("gaussian"); Text("دفعات").tag("burst")
+                    }
+                    HStack {
+                        Button("تطبيق التأخير") {
+                            Task { await client.gameServerAction([
+                                "action": "delay", "kind": "ip", "value": flow.server_ip,
+                                "up_delay_ms": String(Int(upDelay)), "up_jitter_ms": String(Int(upJitter)), "up_jitter_mode": upMode,
+                                "down_delay_ms": String(Int(downDelay)), "down_jitter_ms": String(Int(downJitter)), "down_jitter_mode": downMode
+                            ]) }
+                        }
+                        Button("إزالة التأخير") { Task { await client.gameServerAction(["action": "remove_delay", "kind": "ip", "value": flow.server_ip]) } }
+                    }
+                }.font(.caption)
+            }
+        }
+        .padding(10)
+        .background(Color(white: 0.08))
+        .cornerRadius(14)
     }
 }

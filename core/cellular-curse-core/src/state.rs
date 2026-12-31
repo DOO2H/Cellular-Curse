@@ -191,6 +191,12 @@ pub struct DaemonSnapshot {
     pub utun_status: UtunStatus,
     #[serde(default)]
     pub adblock: crate::adblock::AdBlockSnapshot,
+    #[serde(default)]
+    pub local_cdn_dns: crate::local_cdn::LocalCdnStatus,
+    #[serde(default)]
+    pub game_servers: crate::game_servers::GameServersSnapshot,
+    #[serde(default)]
+    pub smoltcp_flows: crate::tcp_stack::SmolTcpFlowsSnapshot,
 }
 
 pub struct RuntimeState {
@@ -648,6 +654,9 @@ impl RuntimeState {
             ipv6_status: self.ipv6_status.clone(),
             utun_status: self.utun_status.clone(),
             adblock: crate::adblock::snapshot_global(100),
+            local_cdn_dns: crate::local_cdn::status_snapshot(),
+            game_servers: crate::game_servers::snapshot(),
+            smoltcp_flows: crate::tcp_stack::smoltcp_flows_snapshot(),
         }
     }
 }

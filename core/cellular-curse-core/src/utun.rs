@@ -1099,6 +1099,12 @@ impl FakeIpPool {
         }) {
             return false;
         }
+        // Local CDN DNS domains get the REAL carrier-resolved edge IP (no Fake-IP), so the
+        // client connects to the nearest Sony/Epic edge while the relay still applies TTL,
+        // stats and per-device limits.
+        if crate::local_cdn::is_local_cdn_domain(&h) {
+            return false;
+        }
         true
     }
 
@@ -1669,8 +1675,7 @@ fn handle_ipv4_packet(
                         PacketOrigin::HotspotBpf { .. } => hotspot_mtu,
                         PacketOrigin::Utun => utun_cfg.mtu.clamp(576, 1500),
                     };
-                    let total_active = tcp_sessions.len() + smol_sessions.len();
-                    let (tx_buf, rx_buf) = adaptive_tcp_buf_sizes(total_active);
+                    let (tx_buf, rx_buf) = adaptive_tcp_buf_sizes(crate::tcp_stack::active_bulk_flow_count());
                     if let Ok(mut smol_sess) = SmolTcpFlow::new(
                         origin,
                         src_ip,
@@ -1966,6 +1971,12 @@ fn handle_ipv4_packet(
                 let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &icmp_err, metrics);
             }
             return;
+        } else if crate::game_servers::is_blocked(dst_ip) {
+            // "سيرفرات الألعاب": blocked game server IP / CIDR / country -> ICMP unreachable so the game rematchmakes quickly.
+            if let Some(icmp_err) = build_icmp_port_unreachable(dst_ip, src_ip, ip_pkt) {
+                let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &icmp_err, metrics);
+            }
+            return;
         } else if utun_cfg.relay_udp {
             let key = ClientUdpKey {
                 client_ip: src_ip,
@@ -2023,9 +2034,35 @@ fn handle_ipv4_packet(
                 } else {
                     SocketAddr::V4(SocketAddrV4::new(real_dst, dst_port))
                 };
+                let client_label = src_ip.to_string();
+                let plen = payload.len();
+                if !crate::game_servers::allow_limited(&client_label, real_dst, plen, false) {
+                    crate::game_servers::note_udp_out(&device_label_for(origin, src_ip), &client_label, real_dst, dst_port, plen, false);
+                    return;
+                }
+                crate::game_servers::note_udp_out(&device_label_for(origin, src_ip), &client_label, real_dst, dst_port, plen, false);
+                if let Some(d) = crate::game_servers::delay_for(real_dst, false) {
+                    let o = reply_origin(origin);
+                    crate::game_servers::enqueue_delayed(d, false, o, src_ip, src_port, real_dst, dst_port, payload.to_vec());
+                    return;
+                }
                 let _ = sess.socket.send_to(payload, target);
             }
         }
+    }
+}
+
+fn device_label_for(origin: PacketOrigin, src_ip: Ipv4Addr) -> String {
+    match origin {
+        PacketOrigin::Utun => "iPhone".to_string(),
+        PacketOrigin::HotspotBpf { .. } => src_ip.to_string(),
+    }
+}
+
+fn reply_origin(origin: PacketOrigin) -> crate::game_servers::UdpReplyOrigin {
+    match origin {
+        PacketOrigin::Utun => crate::game_servers::UdpReplyOrigin { hotspot: false, client_mac: [0; 6], gw_mac: [0; 6] },
+        PacketOrigin::HotspotBpf { client_mac, gw_mac } => crate::game_servers::UdpReplyOrigin { hotspot: true, client_mac, gw_mac },
     }
 }
 
@@ -2066,6 +2103,7 @@ fn run_utun_loop(
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut smol_sessions: HashMap<FlowKey, SmolTcpFlow<PacketOrigin>> = HashMap::new();
     let mut smol_health = SmolTcpHealthGuard::new();
+    let mut last_smol_diag = Instant::now();
     let mut smol_first_syn_logged = false;
     let mut smol_last_log_at = Instant::now() - Duration::from_secs(60);
     eprintln!(
@@ -3117,6 +3155,7 @@ fn run_utun_loop(
                 metrics.smoltcp_sessions.store(smol_sessions.len(), Ordering::Relaxed);
             }
         }
+        publish_smol_flow_diag(&mut smol_sessions, &mut last_smol_diag);
         if smol_health.check_trip() {
             eprintln!(
                 "[cellular-curse] تحذير: فشل محرك TCP الذكي (smoltcp) في إتمام اتصالات الهوتسبوت — تم التبديل التلقائي الآمن للجسر التقليدي دون تعديل إعداداتك المحفوظة."
@@ -3254,6 +3293,14 @@ fn run_utun_loop(
                                     } else {
                                         remote_ip
                                     };
+                                    let client_label = sess.client_ip.to_string();
+                                    crate::game_servers::note_udp_in(&client_label, remote_ip, remote_port, n);
+                                    if crate::game_servers::is_blocked(remote_ip) {
+                                        continue;
+                                    }
+                                    if !crate::game_servers::allow_limited(&client_label, remote_ip, n, true) {
+                                        continue;
+                                    }
                                     let resp_ip = build_ipv4_udp_packet(
                                         reply_src_ip,
                                         remote_port,
@@ -3261,6 +3308,10 @@ fn run_utun_loop(
                                         sess.client_port,
                                         &udp_rx_buf[..n],
                                     );
+                                    if let Some(d) = crate::game_servers::delay_for(remote_ip, true) {
+                                        crate::game_servers::enqueue_delayed(d, true, reply_origin(sess.origin), sess.client_ip, sess.client_port, remote_ip, remote_port, resp_ip);
+                                        continue;
+                                    }
                                     let _ = send_reply_ipv4(sess.origin, fd, bpf_fd, &resp_ip, metrics);
                                 }
                             }
@@ -3269,6 +3320,31 @@ fn run_utun_loop(
                     }
                 }
             }));
+        }
+
+        // 3a. Deliver due delayed game UDP packets (per-server delay/jitter queue).
+        if crate::game_servers::delay_queue_pending() {
+            for d in crate::game_servers::drain_delayed() {
+                let origin = if d.origin.hotspot {
+                    PacketOrigin::HotspotBpf { client_mac: d.origin.client_mac, gw_mac: d.origin.gw_mac }
+                } else {
+                    PacketOrigin::Utun
+                };
+                if d.download {
+                    let _ = send_reply_ipv4(origin, fd, bpf_fd, &d.packet, metrics);
+                } else {
+                    let key = ClientUdpKey { client_ip: d.client_ip, client_port: d.client_port };
+                    if let Some(sess) = udp_sessions.get_mut(&key) {
+                        let target = if let Some(prefix) = sess.nat64_prefix {
+                            SocketAddr::V6(SocketAddrV6::new(darwin::synthesize_nat64_v6(d.server_ip, prefix), d.server_port, 0, 0))
+                        } else {
+                            SocketAddr::V4(SocketAddrV4::new(d.server_ip, d.server_port))
+                        };
+                        let _ = sess.socket.send_to(&d.packet, target);
+                    }
+                }
+                did_work = true;
+            }
         }
 
         // 3b. Lock-free atomic check for hotspot interface state changes from background monitor thread.
@@ -3419,9 +3495,12 @@ fn run_utun_loop(
                 for q in &pending_utun_dns_v6 {
                     poll_fds.push(q.socket.as_raw_fd());
                 }
-                let poll_timeout_ms = earliest_smol_poll_ms
+                let mut poll_timeout_ms = earliest_smol_poll_ms
                     .map(|ms| ms.clamp(1, 15) as i32)
                     .unwrap_or(15);
+                if crate::game_servers::delay_queue_pending() {
+                    poll_timeout_ms = 1;
+                }
                 if poll_fds.is_empty() {
                     std::thread::sleep(Duration::from_millis(5));
                 } else {
@@ -4776,6 +4855,7 @@ resolver #1
         let mut tcp_sessions = HashMap::new();
         let mut smol_sessions = HashMap::new();
         let mut smol_health = SmolTcpHealthGuard::new();
+    let mut last_smol_diag = Instant::now();
         let mut udp_sessions = HashMap::new();
         let mut pending_dns = Vec::new();
         let mut warmups = Vec::new();
@@ -4834,6 +4914,25 @@ resolver #1
 
 
 #[cfg(target_os = "linux")]
+fn publish_smol_flow_diag(
+    smol_sessions: &mut HashMap<FlowKey, SmolTcpFlow<PacketOrigin>>,
+    last: &mut Instant,
+) {
+    if last.elapsed() < Duration::from_millis(1000) {
+        return;
+    }
+    *last = Instant::now();
+    let mut diags = Vec::with_capacity(smol_sessions.len());
+    for s in smol_sessions.values_mut() {
+        let origin = match s.origin {
+            PacketOrigin::Utun => "iphone_utun",
+            PacketOrigin::HotspotBpf { .. } => "hotspot",
+        };
+        diags.push(s.diag(origin));
+    }
+    crate::tcp_stack::publish_smoltcp_flows(diags, smol_sessions.len());
+}
+
 pub mod linux_e2e {
     use super::*;
     use std::os::unix::io::RawFd;
@@ -4864,8 +4963,17 @@ pub mod linux_e2e {
 
     fn write_tap_eth(tap_fd: RawFd, client_mac: [u8; 6], gw_mac: [u8; 6], ip_pkt: &[u8]) {
         let eth = build_eth_ipv4_frame(client_mac, gw_mac, ip_pkt);
-        unsafe {
-            let _ = libc::write(tap_fd, eth.as_ptr() as *const libc::c_void, eth.len());
+        for _ in 0..256 {
+            let rc = unsafe { libc::write(tap_fd, eth.as_ptr() as *const libc::c_void, eth.len()) };
+            if rc >= 0 {
+                return;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EAGAIN) || err.raw_os_error() == Some(libc::ENOBUFS) {
+                std::thread::yield_now();
+                continue;
+            }
+            return;
         }
     }
 
@@ -4885,7 +4993,8 @@ pub mod linux_e2e {
         }
     }
 
-    fn emit_with_impairment(
+    
+fn emit_with_impairment(
         origin: PacketOrigin,
         tun_fd: RawFd,
         tap_fd: RawFd,
@@ -4919,6 +5028,18 @@ pub mod linux_e2e {
 
     /// Runs the ACTUAL production utun.rs TCP/DNS/Fake-IP/AdBlock/SmolTcpFlow/TcpProxySession
     /// router loop over real Linux TAP (bridge100 Ethernet) + TUN (Darwin utun L3) fds!
+
+    struct E2eUpDelay {
+        due: Instant,
+        origin: PacketOrigin,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        payload: Vec<u8>,
+        client_label: String,
+    }
+
     pub fn run_e2e_router(
         tap_fd: RawFd,
         tun_fd: RawFd,
@@ -4934,11 +5055,13 @@ pub mod linux_e2e {
         let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
         let mut smol_sessions: HashMap<FlowKey, SmolTcpFlow<PacketOrigin>> = HashMap::new();
         let mut smol_health = SmolTcpHealthGuard::new();
+    let mut last_smol_diag = Instant::now();
         let mut fake_ip_pool = FakeIpPool::new();
         let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
         let mut seq_seed: u32 = 0x2233_4455;
         let mut tx_counter: usize = 0;
         let mut delayed: VecDeque<(Instant, PacketOrigin, Vec<u8>)> = VecDeque::new();
+        let mut e2e_up_delay: Vec<E2eUpDelay> = Vec::new();
         let mut tap_buf = vec![0u8; 4096];
         let mut tun_buf = vec![0u8; 4096];
         let mut udp_rx_buf = vec![0u8; 4096];
@@ -5044,6 +5167,7 @@ pub mod linux_e2e {
                                     &mut seq_seed,
                                     &mut tx_counter,
                                     &mut delayed,
+                                    &mut e2e_up_delay,
                                     &controls,
                                     &metrics,
                                 );
@@ -5086,9 +5210,42 @@ pub mod linux_e2e {
                         &mut seq_seed,
                         &mut tx_counter,
                         &mut delayed,
+                        &mut e2e_up_delay,
                         &controls,
                         &metrics,
                     );
+                }
+            }
+
+            // Deliver due delayed game UDP uploads (e2e path) without stalling the loop.
+            if !e2e_up_delay.is_empty() {
+                let now = Instant::now();
+                let mut i = 0;
+                while i < e2e_up_delay.len() {
+                    if e2e_up_delay[i].due <= now {
+                        let item = e2e_up_delay.remove(i);
+                        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                            let target = SocketAddr::V4(SocketAddrV4::new(item.dst_ip, item.dst_port));
+                            if sock.send_to(&item.payload, target).is_ok() {
+                                let mut rbuf = [0u8; 2048];
+                                if let Ok((rn, _)) = sock.recv_from(&mut rbuf) {
+                                    crate::game_servers::note_udp_in(&item.client_label, item.dst_ip, item.dst_port, rn);
+                                    if crate::game_servers::allow_limited(&item.client_label, item.dst_ip, rn, true) {
+                                        let resp = build_ipv4_udp_packet(item.dst_ip, item.dst_port, item.src_ip, item.src_port, &rbuf[..rn]);
+                                        if let Some(dm) = crate::game_servers::delay_for(item.dst_ip, true) {
+                                            delayed.push_back((Instant::now() + Duration::from_millis(dm), item.origin, resp));
+                                        } else {
+                                            emit_with_impairment(item.origin, tun_fd, tap_fd, &resp, &mut tx_counter, &mut delayed, &controls);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        did_work = true;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
 
@@ -5122,6 +5279,8 @@ pub mod linux_e2e {
                     }
                 }
             }
+
+            publish_smol_flow_diag(&mut smol_sessions, &mut last_smol_diag);
 
             // 4. Drive legacy TcpProxySession flows
             let mut dead_leg = Vec::new();
@@ -5265,7 +5424,7 @@ pub mod linux_e2e {
             }
 
             if !did_work {
-                let sleep_ms = earliest_ms.unwrap_or(2).clamp(1, 5);
+                let sleep_ms = if crate::game_servers::delay_queue_pending() { 1 } else { earliest_ms.unwrap_or(2).clamp(1, 5) };
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
         }
@@ -5288,6 +5447,7 @@ pub mod linux_e2e {
         seq_seed: &mut u32,
         tx_counter: &mut usize,
         delayed: &mut VecDeque<(Instant, PacketOrigin, Vec<u8>)>,
+        e2e_up_delay: &mut Vec<E2eUpDelay>,
         controls: &E2eControls,
         _metrics: &UtunMetrics,
     ) {
@@ -5367,14 +5527,49 @@ pub mod linux_e2e {
             }
             // Gaming UDP fast path (NAT relay)
             if udp_len >= 8 && udp_len <= l4.len() {
+                let payload = &l4[8..udp_len];
+                let dev = device_label_for(origin, src_ip);
+                let client_label = src_ip.to_string();
+                if crate::game_servers::is_blocked(dst_ip) {
+                    if let Some(icmp) = build_icmp_port_unreachable(dst_ip, src_ip, ip_pkt) {
+                        emit_with_impairment(origin, tun_fd, tap_fd, &icmp, tx_counter, delayed, controls);
+                    }
+                    return;
+                }
+                crate::game_servers::note_udp_out(&dev, &client_label, dst_ip, dst_port, payload.len(), false);
+                if !crate::game_servers::allow_limited(&client_label, dst_ip, payload.len(), false) {
+                    return;
+                }
+                if let Some(dm) = crate::game_servers::delay_for(dst_ip, false) {
+                    // Non-blocking upload delay: queue and forward later so other flows are not stalled.
+                    e2e_up_delay.push(E2eUpDelay {
+                        due: Instant::now() + Duration::from_millis(dm),
+                        origin,
+                        src_ip,
+                        src_port,
+                        dst_ip,
+                        dst_port,
+                        payload: payload.to_vec(),
+                        client_label: client_label.clone(),
+                    });
+                    return;
+                }
                 if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
                     let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
                     let target = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
-                    if sock.send_to(&l4[8..udp_len], target).is_ok() {
+                    if sock.send_to(payload, target).is_ok() {
                         let mut rbuf = [0u8; 2048];
                         if let Ok((rn, _)) = sock.recv_from(&mut rbuf) {
+                            crate::game_servers::note_udp_in(&client_label, dst_ip, dst_port, rn);
+                            if !crate::game_servers::allow_limited(&client_label, dst_ip, rn, true) {
+                                return;
+                            }
                             let resp = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &rbuf[..rn]);
-                            emit_with_impairment(origin, tun_fd, tap_fd, &resp, tx_counter, delayed, controls);
+                            if let Some(dm) = crate::game_servers::delay_for(dst_ip, true) {
+                                delayed.push_back((Instant::now() + Duration::from_millis(dm), origin, resp));
+                            } else {
+                                emit_with_impairment(origin, tun_fd, tap_fd, &resp, tx_counter, delayed, controls);
+                            }
                         }
                     }
                 }
@@ -5440,7 +5635,7 @@ pub mod linux_e2e {
                             PacketOrigin::HotspotBpf { .. } => 1500,
                             PacketOrigin::Utun => utun_cfg.mtu,
                         };
-                        let (txb, rxb) = adaptive_tcp_buf_sizes(smol_sessions.len());
+                        let (txb, rxb) = adaptive_tcp_buf_sizes(crate::tcp_stack::active_bulk_flow_count());
                         if let Ok(mut smol_sess) = SmolTcpFlow::new(
                             origin, src_ip, src_port, dst_ip, dst_port, remote_domain,
                             stream, use_socks5, mtu, txb, rxb, *seq_seed as u64,

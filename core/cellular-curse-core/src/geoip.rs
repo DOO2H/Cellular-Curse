@@ -29,6 +29,70 @@ impl Default for GeoDb {
     }
 }
 
+static DBIP_V4: &[u8] = include_bytes!("../assets/dbip-country-v4.bin");
+
+fn dbip_country(v4: Ipv4Addr) -> Option<&'static str> {
+    const REC: usize = 10;
+    let val = u32::from(v4);
+    let n = DBIP_V4.len() / REC;
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let off = mid * REC;
+        let start = u32::from_be_bytes(DBIP_V4[off..off+4].try_into().ok()?);
+        let end = u32::from_be_bytes(DBIP_V4[off+4..off+8].try_into().ok()?);
+        if val < start {
+            hi = mid;
+        } else if val > end {
+            lo = mid + 1;
+        } else {
+            let cc = std::str::from_utf8(&DBIP_V4[off+8..off+10]).ok()?;
+            if cc == "ZZ" { return None; }
+            return Some(cc);
+        }
+    }
+    None
+}
+
+fn country_ar_name(cc: &str) -> &'static str {
+    match cc {
+        "SA" => "السعودية",
+        "AE" => "الإمارات",
+        "BH" => "البحرين",
+        "QA" => "قطر",
+        "KW" => "الكويت",
+        "OM" => "عُمان",
+        "EG" => "مصر",
+        "JO" => "الأردن",
+        "IQ" => "العراق",
+        "US" => "الولايات المتحدة",
+        "GB" => "بريطانيا",
+        "DE" => "ألمانيا",
+        "FR" => "فرنسا",
+        "NL" => "هولندا",
+        "IE" => "أيرلندا",
+        "SE" => "السويد",
+        "FI" => "فنلندا",
+        "PL" => "بولندا",
+        "ES" => "إسبانيا",
+        "IT" => "إيطاليا",
+        "TR" => "تركيا",
+        "RU" => "روسيا",
+        "SG" => "سنغافورة",
+        "JP" => "اليابان",
+        "KR" => "كوريا الجنوبية",
+        "AU" => "أستراليا",
+        "CA" => "كندا",
+        "BR" => "البرازيل",
+        "IN" => "الهند",
+        "CN" => "الصين",
+        "HK" => "هونغ كونغ",
+        "ZA" => "جنوب أفريقيا",
+        _ => "دولة خارجية",
+    }
+}
+
 impl GeoDb {
     pub fn new() -> Self {
         let mut db = Self {
@@ -71,6 +135,35 @@ impl GeoDb {
             let _ = db.load_csv(custom);
         }
         db
+    }
+
+    /// Extra seeds for Middle East / Europe cloud regions commonly used by game servers.
+    pub fn add_game_region_seeds(&mut self) {
+        let seeds: &[(&str, &str, &str, &str, u32)] = &[
+            ("15.185.0.0/16", "BH", "البحرين (AWS الشرق الأوسط)", "AWS me-south-1", 16509),
+            ("157.241.0.0/16", "BH", "البحرين (AWS الشرق الأوسط)", "AWS me-south-1", 16509),
+            ("3.28.0.0/15", "AE", "الإمارات (AWS)", "AWS me-central-1", 16509),
+            ("51.112.0.0/16", "AE", "الإمارات (Azure)", "Microsoft Azure UAE", 8075),
+            ("20.38.0.0/16", "QA", "قطر (Azure)", "Microsoft Azure Qatar", 8075),
+            ("34.166.0.0/16", "QA", "قطر (Google Cloud)", "Google Cloud Doha", 15169),
+            ("34.1.208.0/20", "SA", "السعودية (Google Cloud الدمام)", "Google Cloud Dammam", 15169),
+            ("8.213.0.0/16", "SA", "السعودية (Alibaba الرياض)", "Alibaba Riyadh", 45102),
+            ("3.64.0.0/14", "DE", "ألمانيا (AWS فرانكفورت)", "AWS eu-central-1", 16509),
+            ("18.156.0.0/14", "DE", "ألمانيا (AWS فرانكفورت)", "AWS eu-central-1", 16509),
+            ("35.156.0.0/14", "DE", "ألمانيا (AWS فرانكفورت)", "AWS eu-central-1", 16509),
+            ("52.28.0.0/14", "DE", "ألمانيا (AWS فرانكفورت)", "AWS eu-central-1", 16509),
+            ("3.248.0.0/13", "IE", "أيرلندا (AWS)", "AWS eu-west-1", 16509),
+            ("52.16.0.0/14", "IE", "أيرلندا (AWS)", "AWS eu-west-1", 16509),
+            ("34.240.0.0/13", "IE", "أيرلندا (AWS)", "AWS eu-west-1", 16509),
+            ("35.176.0.0/13", "GB", "بريطانيا (AWS لندن)", "AWS eu-west-2", 16509),
+            ("18.130.0.0/16", "GB", "بريطانيا (AWS لندن)", "AWS eu-west-2", 16509),
+            ("15.160.0.0/14", "FR", "فرنسا (AWS باريس)", "AWS eu-west-3", 16509),
+            ("13.48.0.0/13", "SE", "السويد (AWS ستوكهولم)", "AWS eu-north-1", 16509),
+            ("15.184.0.0/13", "BH", "البحرين (AWS الشرق الأوسط)", "AWS me-south-1", 16509),
+        ];
+        for (cidr, cc, ar, org, asn) in seeds {
+            self.insert_cidr(cidr, cc, ar, org, *asn);
+        }
     }
 
     pub fn insert_cidr(&mut self, cidr: &str, cc: &str, country_ar: &str, org: &str, asn: u32) {
@@ -154,6 +247,14 @@ impl GeoDb {
                 }
                 if let Some((entry, _)) = best {
                     return entry.info.clone();
+                }
+                if let Some(cc) = dbip_country(v4) {
+                    return GeoInfo {
+                        country_code: cc.to_string(),
+                        country_ar: country_ar_name(cc).to_string(),
+                        org: "DB-IP".to_string(),
+                        asn: 0,
+                    };
                 }
                 GeoInfo {
                     country_code: "INTL".to_string(),

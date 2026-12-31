@@ -1,3 +1,21 @@
+
+fn de_u64_loose<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("number or numeric string") }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u64, E> { Ok(v) }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u64, E> { Ok(v.max(0) as u64) }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<u64, E> { Ok(v.max(0.0) as u64) }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<u64, E> { Ok(v.trim().parse::<f64>().unwrap_or(0.0).max(0.0) as u64) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<u64, E> { Ok(0) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<u64, E> { Ok(0) }
+    }
+    d.deserialize_any(V)
+}
+fn de_u32_loose<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(de_u64_loose(d)? as u32)
+}
 use std::time::Instant;
 mod dashboard;
 
@@ -213,6 +231,8 @@ async fn main() {
         }
     }
     adblock::init_global_adblock(&cfg);
+    cellular_curse_core::local_cdn::update_policy(&cfg);
+    cellular_curse_core::game_servers::apply_config(&cfg);
 
     let caps = darwin::probe_capabilities();
     if cfg.performance.anti_lockscreen_throttle {
@@ -551,9 +571,12 @@ async fn main() {
             loop {
                 sleep(Duration::from_secs(2)).await;
                 let latest = ctx_sync.config.read().await.clone();
+                cellular_curse_core::local_cdn::update_policy(&latest);
+                cellular_curse_core::game_servers::apply_config(&latest);
                 *cfg_sync.write().await = latest;
             }
         });
+        cellular_curse_core::local_cdn::start_discovery_task();
         let ctx_dns_err = Arc::clone(&ctx);
         tokio::spawn(async move {
             if let Err(e) = dns::run_smart_dns_server(dns_bind.clone(), cfg_arc).await {
@@ -1791,6 +1814,39 @@ async fn relay_bidirectional(
             }
         });
 
+    // Local CDN DNS: for PlayStation/Epic download hosts, dial the exact edge IP the client
+    // was given by the carrier DNS (do NOT re-resolve the SNI via AdGuard, which would
+    // geo-steer to a distant node). If the destination is a Fake-IP (stale cached answer),
+    // resolve the hostname via the carrier DNS instead. TTL, stats, per-device limits and
+    // Anti-DPI settings are untouched.
+    let mut local_cdn_direct_ip: Option<String> = None;
+    if !target_host.is_empty()
+        && target_host.parse::<IpAddr>().is_err()
+        && cellular_curse_core::local_cdn::cfg_matches(&cfg, &target_host)
+        && rule.as_ref().and_then(|r| r.pinned_ip.clone()).filter(|s| !s.trim().is_empty()).is_none()
+    {
+        if let Ok(dst) = target_addr.trim().parse::<Ipv4Addr>() {
+            let o = dst.octets();
+            let is_fake = o[0] == 198 && o[1] == 19;
+            if !is_fake && !dst.is_unspecified() && !dst.is_loopback() {
+                local_cdn_direct_ip = Some(dst.to_string());
+            }
+        }
+        if local_cdn_direct_ip.is_none() {
+            if let Some(IpAddr::V4(v4)) = cellular_curse_core::local_cdn::resolve_a_via_carrier(&target_host)
+                .await
+                .into_iter()
+                .find(|ip| ip.is_ipv4())
+            {
+                local_cdn_direct_ip = Some(v4.to_string());
+            }
+        }
+        if local_cdn_direct_ip.is_some() {
+            cellular_curse_core::local_cdn::note_direct_edge_connect();
+        }
+    }
+    let connect_host = local_cdn_direct_ip.clone().unwrap_or(connect_host);
+
     let utun_ip_str = cfg.utun.tunnel_ip.trim();
     let is_client_flow = !peer.ip().is_loopback() && client_ip != utun_ip_str;
     let (detected_uplink, nat64_detected) = {
@@ -2881,6 +2937,8 @@ async fn handle_api_client(
                 let _ = darwin::keep_awake_set(new_cfg.performance.anti_lockscreen_throttle);
                 *ctx.config.write().await = new_cfg.clone();
                 adblock::sync_global_adblock_config(&new_cfg);
+                cellular_curse_core::local_cdn::update_policy(&new_cfg);
+                cellular_curse_core::game_servers::apply_config(&new_cfg);
 
                 let _ = dns::flush_dns_cache();
                 let caps = ctx.caps.read().await.clone();
@@ -3300,6 +3358,8 @@ async fn handle_api_client(
                         let _ = darwin::keep_awake_set(new_cfg.performance.anti_lockscreen_throttle);
                         let _ = dns::flush_dns_cache();
                         *ctx.config.write().await = new_cfg.clone();
+                        cellular_curse_core::local_cdn::update_policy(&new_cfg);
+                cellular_curse_core::game_servers::apply_config(&new_cfg);
 
                         let caps = ctx.caps.read().await.clone();
                         let rt = apply_darwin_runtime_state(&new_cfg, &caps);
@@ -3441,6 +3501,97 @@ async fn handle_api_client(
                 "application/json; charset=utf-8",
                 r#"{"ok":true,"updating":true}"#.to_string(),
             )
+        }
+        ("POST", "/api/game-servers") => {
+            #[derive(serde::Deserialize)]
+            struct GsReq {
+                action: String,
+                #[serde(default)]
+                kind: String,
+                #[serde(default)]
+                value: String,
+                #[serde(default, deserialize_with = "de_u64_loose")]
+                download_bps: u64,
+                #[serde(default, deserialize_with = "de_u64_loose")]
+                upload_bps: u64,
+                #[serde(default, deserialize_with = "de_u32_loose")]
+                delay_ms: u32,
+                #[serde(default, deserialize_with = "de_u32_loose")]
+                jitter_ms: u32,
+                #[serde(default)]
+                jitter_mode: String,
+                #[serde(default)]
+                direction: String,
+                #[serde(default, deserialize_with = "de_u32_loose")]
+                up_delay_ms: u32,
+                #[serde(default, deserialize_with = "de_u32_loose")]
+                up_jitter_ms: u32,
+                #[serde(default, deserialize_with = "de_u32_loose")]
+                down_delay_ms: u32,
+                #[serde(default, deserialize_with = "de_u32_loose")]
+                down_jitter_ms: u32,
+                #[serde(default)]
+                up_jitter_mode: String,
+                #[serde(default)]
+                down_jitter_mode: String,
+            }
+            match serde_json::from_str::<GsReq>(&body) {
+                Ok(req) => {
+                    use cellular_curse_core::game_servers as gs;
+                    let mut cfg = ctx.config.read().await.clone();
+                    let act = req.action.trim().to_ascii_lowercase();
+                    let res: Result<String, String> = (|| {
+                        match act.as_str() {
+                            "block" => {
+                                let b = gs::normalize_block(&gs::GameServerBlock { kind: req.kind.clone(), value: req.value.clone() }).ok_or("قيمة الحظر غير صالحة")?;
+                                if !cfg.game_server_blocks.contains(&b) { cfg.game_server_blocks.push(b); }
+                                Ok("تم حظر السيرفر".into())
+                            }
+                            "unblock" => {
+                                let b = gs::normalize_block(&gs::GameServerBlock { kind: req.kind.clone(), value: req.value.clone() }).ok_or("قيمة الحظر غير صالحة")?;
+                                cfg.game_server_blocks.retain(|x| *x != b);
+                                Ok("تم إلغاء الحظر".into())
+                            }
+                            "limit" => {
+                                let l = gs::normalize_limit(&gs::GameServerLimit { kind: req.kind.clone(), value: req.value.clone(), download_bps: req.download_bps, upload_bps: req.upload_bps }).ok_or("قيمة الحد غير صالحة")?;
+                                cfg.game_server_limits.retain(|x| !(x.kind == l.kind && x.value == l.value));
+                                if l.download_bps > 0 || l.upload_bps > 0 { cfg.game_server_limits.push(l); }
+                                Ok("تم حفظ حد السرعة".into())
+                            }
+                            "remove_limit" => {
+                                let l = gs::normalize_limit(&gs::GameServerLimit { kind: req.kind.clone(), value: req.value.clone(), download_bps: 0, upload_bps: 0 }).ok_or("قيمة الحد غير صالحة")?;
+                                cfg.game_server_limits.retain(|x| !(x.kind == l.kind && x.value == l.value));
+                                Ok("تمت إزالة حد السرعة".into())
+                            }
+                            "delay" => {
+                                let d = gs::normalize_delay(&gs::GameServerDelay { kind: req.kind.clone(), value: req.value.clone(), delay_ms: req.delay_ms, jitter_ms: req.jitter_ms, jitter_mode: req.jitter_mode.clone(), direction: req.direction.clone(), up_delay_ms: req.up_delay_ms, up_jitter_ms: req.up_jitter_ms, down_delay_ms: req.down_delay_ms, down_jitter_ms: req.down_jitter_ms, up_jitter_mode: req.up_jitter_mode.clone(), down_jitter_mode: req.down_jitter_mode.clone() }).ok_or("قيمة التأخير غير صالحة")?;
+                                cfg.game_server_delays.retain(|x| !(x.kind == d.kind && x.value == d.value));
+                                if d.delay_ms > 0 || d.jitter_ms > 0 || d.up_delay_ms > 0 || d.up_jitter_ms > 0 || d.down_delay_ms > 0 || d.down_jitter_ms > 0 { cfg.game_server_delays.push(d); }
+                                Ok("تم حفظ التأخير".into())
+                            }
+                            "remove_delay" => {
+                                let d = gs::normalize_delay(&gs::GameServerDelay { kind: req.kind.clone(), value: req.value.clone(), delay_ms: 0, jitter_ms: 0, jitter_mode: String::new(), direction: String::new(), up_delay_ms: 0, up_jitter_ms: 0, down_delay_ms: 0, down_jitter_ms: 0, up_jitter_mode: String::new(), down_jitter_mode: String::new() }).ok_or("قيمة التأخير غير صالحة")?;
+                                cfg.game_server_delays.retain(|x| !(x.kind == d.kind && x.value == d.value));
+                                Ok("تمت إزالة التأخير".into())
+                            }
+                            _ => Err("إجراء غير معروف".into()),
+                        }
+                    })();
+                    match res {
+                        Ok(msg) => {
+                            let save = cfg.save(&ctx.config_path);
+                            *ctx.config.write().await = cfg.clone();
+                            gs::apply_config(&cfg);
+                            match save {
+                                Ok(()) => ("200 OK", "application/json; charset=utf-8", serde_json::json!({"ok": true, "message": msg, "game_servers": gs::snapshot()}).to_string()),
+                                Err(e) => ("500 Internal Server Error", "application/json; charset=utf-8", serde_json::json!({"ok": false, "error": format!("فشل حفظ config.toml: {e}")}).to_string()),
+                            }
+                        }
+                        Err(e) => ("400 Bad Request", "application/json; charset=utf-8", serde_json::json!({"ok": false, "error": e}).to_string()),
+                    }
+                }
+                Err(e) => ("400 Bad Request", "application/json; charset=utf-8", serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+            }
         }
         ("POST", "/api/logs/clear") => {
             ctx.state.write().await.clear_logs();

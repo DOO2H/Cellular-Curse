@@ -1707,3 +1707,118 @@ int32_t np_poll_read_fds(const int32_t *fds, size_t count, int32_t timeout_ms) {
     int rc = poll(pfds, (nfds_t)n, timeout_ms);
     return (rc < 0) ? -1 : (int32_t)rc;
 }
+
+/*
+ * Carrier DNS discovery via SCDynamicStore.
+ * Emits lines "<service-id>|<interface>|<server>" for every State:/Network/Service/<id>/DNS
+ * ServerAddresses entry, with the interface taken from State:/Network/Service/<id>/IPv4
+ * (InterfaceName) or IPv6. Read-only; never modifies system configuration.
+ */
+int32_t np_sc_copy_dns_servers(char *buf, size_t buf_len) {
+    typedef void *(*fn_store_create)(void *, void *, void *, void *);
+    typedef void *(*fn_copy_keys)(void *, void *);
+    typedef void *(*fn_copy_value)(void *, void *);
+    typedef void *(*fn_str_create)(void *, const char *, uint32_t);
+    typedef long (*fn_arr_count)(void *);
+    typedef void *(*fn_arr_get)(void *, long);
+    typedef const void *(*fn_dict_get)(void *, const void *);
+    typedef unsigned char (*fn_str_get)(void *, char *, long, uint32_t);
+    typedef void (*fn_release)(void *);
+    typedef unsigned long (*fn_get_type)(void *);
+    typedef unsigned long (*fn_arr_type)(void);
+    typedef unsigned long (*fn_str_type)(void);
+
+    if (buf == NULL || buf_len == 0) return 0;
+    buf[0] = '\0';
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+    if (!cf || !sc) {
+        if (cf) dlclose(cf);
+        if (sc) dlclose(sc);
+        return 0;
+    }
+    fn_store_create store_create = (fn_store_create)dlsym(sc, "SCDynamicStoreCreate");
+    fn_copy_keys copy_keys = (fn_copy_keys)dlsym(sc, "SCDynamicStoreCopyKeyList");
+    fn_copy_value copy_value = (fn_copy_value)dlsym(sc, "SCDynamicStoreCopyValue");
+    fn_str_create str_create = (fn_str_create)dlsym(cf, "CFStringCreateWithCString");
+    fn_arr_count arr_count = (fn_arr_count)dlsym(cf, "CFArrayGetCount");
+    fn_arr_get arr_get = (fn_arr_get)dlsym(cf, "CFArrayGetValueAtIndex");
+    fn_dict_get dict_get = (fn_dict_get)dlsym(cf, "CFDictionaryGetValue");
+    fn_str_get str_get = (fn_str_get)dlsym(cf, "CFStringGetCString");
+    fn_release release = (fn_release)dlsym(cf, "CFRelease");
+    fn_get_type get_type = (fn_get_type)dlsym(cf, "CFGetTypeID");
+    fn_arr_type arr_type = (fn_arr_type)dlsym(cf, "CFArrayGetTypeID");
+    fn_str_type str_type = (fn_str_type)dlsym(cf, "CFStringGetTypeID");
+    int32_t lines = 0;
+    if (store_create && copy_keys && copy_value && str_create && arr_count && arr_get && dict_get && str_get && release && get_type && arr_type && str_type) {
+        void *name = str_create(NULL, "cellular-curse-dns-discovery", 0x08000100);
+        void *store = store_create(NULL, name, NULL, NULL);
+        void *pattern = str_create(NULL, "State:/Network/Service/.*/DNS", 0x08000100);
+        void *keys = (store && pattern) ? copy_keys(store, pattern) : NULL;
+        size_t used = 0;
+        if (keys && get_type(keys) == arr_type()) {
+            long n = arr_count(keys);
+            for (long k = 0; k < n; k++) {
+                void *key = arr_get(keys, k);
+                char keybuf[256];
+                if (!key || !str_get(key, keybuf, sizeof(keybuf), 0x08000100)) continue;
+                /* keybuf: State:/Network/Service/<id>/DNS */
+                const char *prefix = "State:/Network/Service/";
+                if (strncmp(keybuf, prefix, strlen(prefix)) != 0) continue;
+                char sid[160];
+                const char *rest = keybuf + strlen(prefix);
+                const char *slash = strchr(rest, '/');
+                if (!slash || (size_t)(slash - rest) >= sizeof(sid)) continue;
+                memcpy(sid, rest, (size_t)(slash - rest));
+                sid[slash - rest] = '\0';
+
+                char ifname[64] = "";
+                const char *fams[2] = {"IPv4", "IPv6"};
+                for (int f = 0; f < 2 && ifname[0] == '\0'; f++) {
+                    char ikey[256];
+                    snprintf(ikey, sizeof(ikey), "State:/Network/Service/%s/%s", sid, fams[f]);
+                    void *iks = str_create(NULL, ikey, 0x08000100);
+                    void *iv = iks ? copy_value(store, iks) : NULL;
+                    if (iv) {
+                        void *ifkey = str_create(NULL, "InterfaceName", 0x08000100);
+                        const void *ifv = ifkey ? dict_get(iv, ifkey) : NULL;
+                        if (ifv && get_type((void *)ifv) == str_type()) {
+                            str_get((void *)ifv, ifname, sizeof(ifname), 0x08000100);
+                        }
+                        if (ifkey) release(ifkey);
+                        release(iv);
+                    }
+                    if (iks) release(iks);
+                }
+
+                void *dns = copy_value(store, key);
+                if (dns) {
+                    void *sakey = str_create(NULL, "ServerAddresses", 0x08000100);
+                    const void *arr = sakey ? dict_get(dns, sakey) : NULL;
+                    if (arr && get_type((void *)arr) == arr_type()) {
+                        long m = arr_count((void *)arr);
+                        for (long j = 0; j < m; j++) {
+                            void *sv = arr_get((void *)arr, j);
+                            char srv[128];
+                            if (sv && get_type(sv) == str_type() && str_get(sv, srv, sizeof(srv), 0x08000100)) {
+                                int w = snprintf(buf + used, buf_len - used, "%s|%s|%s\n", sid, ifname, srv);
+                                if (w < 0 || (size_t)w >= buf_len - used) break;
+                                used += (size_t)w;
+                                lines++;
+                            }
+                        }
+                    }
+                    if (sakey) release(sakey);
+                    release(dns);
+                }
+            }
+        }
+        if (keys) release(keys);
+        if (pattern) release(pattern);
+        if (store) release(store);
+        if (name) release(name);
+    }
+    dlclose(sc);
+    dlclose(cf);
+    return lines;
+}

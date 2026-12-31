@@ -12,7 +12,7 @@
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{CongestionControl, Socket as SmolSocket, SocketBuffer, State as TcpState};
-use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
+use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
@@ -20,21 +20,116 @@ use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::time::Instant;
 
 /// Maximum bytes pumped upstream -> smoltcp TX buffer per tick per flow.
-const MAX_DOWNSTREAM_PUMP_PER_TICK: usize = 262_144;
+const MAX_DOWNSTREAM_PUMP_PER_TICK: usize = 512 * 1024;
 /// Maximum bytes pumped smoltcp RX buffer -> upstream per tick per flow.
-const MAX_UPSTREAM_PUMP_PER_TICK: usize = 65_536;
+const MAX_UPSTREAM_PUMP_PER_TICK: usize = 256 * 1024;
 /// Idle timeout for established/closing flows before forced cleanup (seconds).
 pub const SMOLTCP_SESSION_IDLE_SECS: u64 = 90;
 
-/// Adaptive ring buffer sizes based on active TCP flow count.
-pub fn adaptive_tcp_buf_sizes(active_flows: usize) -> (usize, usize) {
-    if active_flows < 48 {
-        // High-throughput + iOS jetsam-safe: 256 KB TX window, 64 KB RX
-        (256 * 1024, 64 * 1024)
+fn selected_congestion_control() -> CongestionControl {
+    static CC: std::sync::OnceLock<CongestionControl> = std::sync::OnceLock::new();
+    *CC.get_or_init(|| {
+        match std::env::var("CELLULAR_CURSE_SMOLTCP_CC")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "cubic" => CongestionControl::Cubic,
+            "reno" => CongestionControl::Reno,
+            // Default: CongestionControl::None on the 1-hop local Wi-Fi/USB LAN (bridge100/utun).
+            // smoltcp 0.12's Cubic has a unit bug (w_max in bytes with C=0.4 in segments) and
+            // shrinks cwnd on every dupack, collapsing throughput under random Wi-Fi loss.
+            // With None, in-flight bytes are bounded by min(client_rwnd, adaptive tx_buf),
+            // fast-retransmit (3 dupacks) and 10 ms min-RTO remain active, and real WAN
+            // congestion control runs in the iOS kernel TCP stack on the cellular uplink.
+            _ => CongestionControl::None,
+        }
+    })
+}
+
+/// Adaptive ring buffer sizes based on ACTIVE BULK flow count (not total sessions).
+/// Idle/background flows (PS5 menus, iPad/iPhone keep-alives) must not shrink the
+/// window of download flows. Returns (tx_to_client, rx_from_client).
+///
+/// Download throughput is bounded by the TX buffer / RTT: at 30 ms RTT a 64 KB TX
+/// buffer caps one flow near 2 MB/s, 256 KB near 8.5 MB/s, 512 KB near 17 MB/s.
+pub fn adaptive_tcp_buf_sizes(bulk_flows: usize) -> (usize, usize) {
+
+    if bulk_flows < 24 {
+        (512 * 1024, 128 * 1024)
+    } else if bulk_flows < 64 {
+        (384 * 1024, 128 * 1024)
     } else {
-        // High-concurrency lean mode: 64 KB TX, 32 KB RX
-        (64 * 1024, 32 * 1024)
+        // Extreme bulk concurrency: still far above the old 64 KB cliff.
+        (256 * 1024, 64 * 1024)
     }
+}
+
+/// Bytes downloaded (upstream -> client) within the recent window for a flow to count as bulk.
+pub const BULK_FLOW_BYTES_THRESHOLD: u64 = 64 * 1024;
+pub const BULK_FLOW_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SmolTcpFlowDiag {
+    pub client: String,
+    pub remote: String,
+    pub domain: String,
+    pub origin: String,
+    pub tx_buf_kb: usize,
+    pub rx_buf_kb: usize,
+    pub bytes_to_client: u64,
+    pub recent_kbps: u64,
+    pub bulk: bool,
+    /// Estimated congestion window proxy: bytes in flight (highest sent seq - highest ACK).
+    pub in_flight_bytes: u32,
+    pub max_in_flight_bytes: u32,
+    pub client_window_bytes: u32,
+    pub rtt_ms: u32,
+    pub retransmits: u32,
+    pub idle_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SmolTcpFlowsSnapshot {
+    pub total_sessions: usize,
+    pub bulk_sessions: usize,
+    pub next_tx_buf_kb: usize,
+    pub next_rx_buf_kb: usize,
+    pub top_flows: Vec<SmolTcpFlowDiag>,
+}
+
+fn flows_registry() -> &'static std::sync::Mutex<SmolTcpFlowsSnapshot> {
+    static R: std::sync::OnceLock<std::sync::Mutex<SmolTcpFlowsSnapshot>> = std::sync::OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(SmolTcpFlowsSnapshot::default()))
+}
+
+static BULK_FLOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of smoltcp flows that recently transferred bulk data (used for buffer sizing).
+pub fn active_bulk_flow_count() -> usize {
+    BULK_FLOW_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn publish_smoltcp_flows(mut flows: Vec<SmolTcpFlowDiag>, total_sessions: usize) {
+    let bulk = flows.iter().filter(|f| f.bulk).count();
+    BULK_FLOW_COUNT.store(bulk, std::sync::atomic::Ordering::Relaxed);
+    flows.sort_by(|a, b| b.recent_kbps.cmp(&a.recent_kbps).then(b.bytes_to_client.cmp(&a.bytes_to_client)));
+    flows.truncate(8);
+    let (tx, rx) = adaptive_tcp_buf_sizes(bulk);
+    if let Ok(mut g) = flows_registry().lock() {
+        *g = SmolTcpFlowsSnapshot {
+            total_sessions,
+            bulk_sessions: bulk,
+            next_tx_buf_kb: tx / 1024,
+            next_rx_buf_kb: rx / 1024,
+            top_flows: flows,
+        };
+    }
+}
+
+pub fn smoltcp_flows_snapshot() -> SmolTcpFlowsSnapshot {
+    flows_registry().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +295,75 @@ pub struct SmolTcpFlow<O: Copy> {
     sockets: SocketSet<'static>,
     handle: SocketHandle,
     epoch: Instant,
+    smol_clock_bias_us: i64,
+    rto_boosts: u32,
+    last_client_rx: Instant,
     pub last_active: Instant,
+    tx_buf_bytes: usize,
+    rx_buf_bytes: usize,
+    bytes_to_client: u64,
+    window_bytes: u64,
+    window_start: Instant,
+    recent_bytes: u64,
+    highest_sent: Option<u32>,
+    highest_acked: Option<u32>,
+    in_flight: u32,
+    max_in_flight: u32,
+    client_window: u32,
+    client_wscale: u8,
+    rtt_ms: u32,
+    rtt_sample: Option<(u32, Instant)>,
+    retransmits: u32,
+}
+
+fn seq_after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+/// Parse (seq, ack, payload_len, window, wscale) from an IPv4/TCP packet.
+fn parse_tcp_meta(pkt: &[u8]) -> Option<(u32, u32, usize, u16, Option<u8>)> {
+    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+        return None;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+    let total = (u16::from_be_bytes([pkt[2], pkt[3]]) as usize).min(pkt.len());
+    if total < ihl + 20 {
+        return None;
+    }
+    let t = &pkt[ihl..total];
+    let doff = ((t[12] >> 4) as usize) * 4;
+    if doff < 20 || t.len() < doff {
+        return None;
+    }
+    let seq = u32::from_be_bytes([t[4], t[5], t[6], t[7]]);
+    let ack = u32::from_be_bytes([t[8], t[9], t[10], t[11]]);
+    let win = u16::from_be_bytes([t[14], t[15]]);
+    let mut wscale = None;
+    let mut i = 20;
+    while i < doff {
+        match t[i] {
+            0 => break,
+            1 => i += 1,
+            kind => {
+                let l = *t.get(i + 1)? as usize;
+                if l < 2 || i + l > doff {
+                    break;
+                }
+                if kind == 3 && l == 3 {
+                    wscale = Some(t[i + 2]);
+                }
+                i += l;
+            }
+        }
+    }
+    let mut payload = t.len() - doff;
+    if t[13] & 0x02 != 0 {
+        payload += 1; // SYN
+    }
+    if t[13] & 0x01 != 0 {
+        payload += 1; // FIN
+    }
+    Some((seq, ack, payload, win, wscale))
 }
 
 impl<O: Copy> SmolTcpFlow<O> {
@@ -238,9 +401,9 @@ impl<O: Copy> SmolTcpFlow<O> {
         let mut socket = SmolSocket::new(rx_buf, tx_buf);
         socket.set_nagle_enabled(false);
         socket.set_ack_delay(None);
-        socket.set_keep_alive(Some(SmolDuration::from_secs(30)));
-        socket.set_timeout(Some(SmolDuration::from_secs(60)));
-        socket.set_congestion_control(CongestionControl::Cubic);
+        socket.set_keep_alive(None);
+        socket.set_timeout(None);
+        socket.set_congestion_control(selected_congestion_control());
         socket
             .listen((IpAddress::Ipv4(smol_remote), remote_port))
             .map_err(|e| format!("smoltcp listen failed: {e:?}"))?;
@@ -270,13 +433,31 @@ impl<O: Copy> SmolTcpFlow<O> {
             sockets,
             handle,
             epoch,
+            smol_clock_bias_us: 0,
+            rto_boosts: 0,
+            last_client_rx: epoch,
             last_active: epoch,
+            tx_buf_bytes: tx_buf_bytes.max(32 * 1024),
+            rx_buf_bytes: rx_buf_bytes.max(16 * 1024),
+            bytes_to_client: 0,
+            window_bytes: 0,
+            window_start: epoch,
+            recent_bytes: 0,
+            highest_sent: None,
+            highest_acked: None,
+            in_flight: 0,
+            max_in_flight: 0,
+            client_window: 0,
+            client_wscale: 0,
+            rtt_ms: 0,
+            rtt_sample: None,
+            retransmits: 0,
         })
     }
 
     #[inline]
     fn smol_now(&self) -> SmolInstant {
-        SmolInstant::from_micros(self.epoch.elapsed().as_micros() as i64)
+        SmolInstant::from_micros(self.epoch.elapsed().as_micros() as i64 + self.smol_clock_bias_us)
     }
 
     /// Feed an inbound IPv4 TCP packet from the client into smoltcp and immediately
@@ -289,12 +470,17 @@ impl<O: Copy> SmolTcpFlow<O> {
         if ip_len < 20 {
             return false;
         }
-        self.last_active = Instant::now();
+        let now_wall = Instant::now();
+        self.last_active = now_wall;
+        self.last_client_rx = now_wall;
+        self.rto_boosts = 0;
+        self.note_client_packet(&ip_pkt[..ip_len]);
         self.device.rx_queue.push_back(ip_pkt[..ip_len].to_vec());
         let now = self.smol_now();
         let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
         let mut emitted = false;
         while let Some(out) = self.device.tx_queue.pop_front() {
+            self.note_server_packet(&out);
             emit(&out);
             emitted = true;
         }
@@ -588,22 +774,140 @@ impl<O: Copy> SmolTcpFlow<O> {
         let now = self.smol_now();
         let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
         while let Some(pkt) = self.device.tx_queue.pop_front() {
+            self.note_server_packet(&pkt);
             emit(&pkt);
             out.did_work = true;
         }
 
-        // 4. Compute next timer delay & check termination
-        let state = self.sockets.get::<SmolSocket>(self.handle).state();
+        // 4. Compute next timer delay, cap runaway LAN RTO, & check termination
+        let (state, unacked) = {
+            let s = self.sockets.get::<SmolSocket>(self.handle);
+            (s.state(), s.send_queue())
+        };
         if state == TcpState::Closed
             || (state == TcpState::TimeWait && self.device.tx_queue.is_empty())
             || self.last_active.elapsed().as_secs() > SMOLTCP_SESSION_IDLE_SECS
         {
             out.dead = true;
         } else if let Some(delay) = self.iface.poll_delay(now, &self.sockets) {
-            out.next_poll_ms = Some(delay.total_millis());
+            let delay_ms = delay.total_millis();
+            // smoltcp 0.12's RttEstimator increments rto_count on fast retransmits and doubles
+            // rtt up to 10,000 ms, freezing flows for 10s on a 3ms Wi-Fi LAN. Cap effective
+            // LAN RTO to 40..320 ms (gentle backoff) when unacked data is waiting for client ACKs.
+            let cap_ms: u64 = (40u64 << self.rto_boosts.min(3)).min(320);
+            if unacked > 0
+                && matches!(state, TcpState::Established | TcpState::CloseWait | TcpState::FinWait1)
+                && delay_ms > cap_ms
+            {
+                let since_rx = self.last_client_rx.elapsed().as_millis() as u64;
+                if since_rx >= cap_ms {
+                    self.smol_clock_bias_us = self.smol_clock_bias_us.saturating_add(delay.total_micros() as i64 + 1000);
+                    self.rto_boosts = self.rto_boosts.saturating_add(1);
+                    self.last_client_rx = Instant::now();
+                    let now2 = self.smol_now();
+                    let _ = self.iface.poll(now2, &mut self.device, &mut self.sockets);
+                    while let Some(pkt) = self.device.tx_queue.pop_front() {
+                        self.note_server_packet(&pkt);
+                        emit(&pkt);
+                        out.did_work = true;
+                    }
+                    out.next_poll_ms = Some(5);
+                } else {
+                    out.next_poll_ms = Some((cap_ms - since_rx).max(1));
+                }
+            } else {
+                out.next_poll_ms = Some(delay_ms);
+            }
         }
 
         out
+    }
+
+
+    fn note_client_packet(&mut self, pkt: &[u8]) {
+        let Some((_, ack, _, win, wscale)) = parse_tcp_meta(pkt) else { return };
+        if let Some(ws) = wscale {
+            self.client_wscale = ws.min(14);
+        }
+        self.client_window = (win as u32) << self.client_wscale;
+        match self.highest_acked {
+            Some(h) if !seq_after(ack, h) => {}
+            _ => {
+                self.highest_acked = Some(ack);
+                if let Some((sample_seq, at)) = self.rtt_sample {
+                    if !seq_after(sample_seq, ack) {
+                        let ms = at.elapsed().as_millis() as u32;
+                        self.rtt_ms = if self.rtt_ms == 0 { ms } else { (self.rtt_ms * 7 + ms) / 8 };
+                        self.rtt_sample = None;
+                    }
+                }
+            }
+        }
+        self.recompute_in_flight();
+    }
+
+    fn note_server_packet(&mut self, pkt: &[u8]) {
+        let Some((seq, _, payload, _, _)) = parse_tcp_meta(pkt) else { return };
+        if payload == 0 {
+            return;
+        }
+        let end = seq.wrapping_add(payload as u32);
+        match self.highest_sent {
+            Some(h) if !seq_after(end, h) => {
+                self.retransmits = self.retransmits.saturating_add(1);
+            }
+            _ => {
+                let fresh = match self.highest_sent {
+                    Some(h) => end.wrapping_sub(h),
+                    None => payload as u32,
+                };
+                self.bytes_to_client += fresh as u64;
+                self.window_bytes += fresh as u64;
+                self.highest_sent = Some(end);
+                if self.rtt_sample.is_none() {
+                    self.rtt_sample = Some((end, Instant::now()));
+                }
+            }
+        }
+        self.recompute_in_flight();
+    }
+
+    fn recompute_in_flight(&mut self) {
+        if let (Some(s), Some(a)) = (self.highest_sent, self.highest_acked) {
+            let d = s.wrapping_sub(a);
+            self.in_flight = if d < 16 * 1024 * 1024 { d } else { 0 };
+            self.max_in_flight = self.max_in_flight.max(self.in_flight);
+        }
+    }
+
+    pub fn is_bulk(&self) -> bool {
+        self.recent_bytes >= BULK_FLOW_BYTES_THRESHOLD && self.last_active.elapsed() < BULK_FLOW_WINDOW
+    }
+
+    pub fn diag(&mut self, origin: &str) -> SmolTcpFlowDiag {
+        let el = self.window_start.elapsed();
+        if el >= std::time::Duration::from_secs(1) {
+            self.recent_bytes = (self.window_bytes as f64 / el.as_secs_f64()) as u64;
+            self.window_bytes = 0;
+            self.window_start = Instant::now();
+        }
+        SmolTcpFlowDiag {
+            client: format!("{}:{}", self.client_ip, self.client_port),
+            remote: format!("{}:{}", self.remote_ip, self.remote_port),
+            domain: self.remote_domain.clone().unwrap_or_default(),
+            origin: origin.to_string(),
+            tx_buf_kb: self.tx_buf_bytes / 1024,
+            rx_buf_kb: self.rx_buf_bytes / 1024,
+            bytes_to_client: self.bytes_to_client,
+            recent_kbps: self.recent_bytes * 8 / 1000,
+            bulk: self.recent_bytes >= BULK_FLOW_BYTES_THRESHOLD,
+            in_flight_bytes: self.in_flight,
+            max_in_flight_bytes: self.max_in_flight,
+            client_window_bytes: self.client_window,
+            rtt_ms: self.rtt_ms,
+            retransmits: self.retransmits,
+            idle_ms: self.last_active.elapsed().as_millis() as u64,
+        }
     }
 
     pub fn is_established(&self) -> bool {
@@ -857,8 +1161,8 @@ mod tests {
 
     #[test]
     fn adaptive_buf_sizes_scale_for_concurrency() {
-        assert_eq!(adaptive_tcp_buf_sizes(4), (256 * 1024, 64 * 1024));
-        assert_eq!(adaptive_tcp_buf_sizes(64), (64 * 1024, 32 * 1024));
+        assert_eq!(adaptive_tcp_buf_sizes(4), (512 * 1024, 128 * 1024));
+        assert_eq!(adaptive_tcp_buf_sizes(64), (256 * 1024, 64 * 1024));
     }
 
     #[test]

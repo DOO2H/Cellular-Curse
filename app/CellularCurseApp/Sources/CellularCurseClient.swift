@@ -108,6 +108,12 @@ final class CellularCurseClient: ObservableObject {
         }
     }
 
+    func gameServerAction(_ payload: [String: String]) async {
+        if await postJSON(path: "api/game-servers", payload: payload) {
+            await fetchStatus(syncForm: false)
+        }
+    }
+
     func emergencyReset() async {
         if await postJSON(path: "api/reset", payload: [String: String]()) {
             await fetchStatus(syncForm: true)

@@ -131,7 +131,7 @@ impl DevicePolicy {
     }
 }
 
-fn default_true() -> bool {
+fn default_local_cdn_true() -> bool {
     true
 }
 
@@ -312,6 +312,16 @@ pub struct DnsConfig {
     pub fallback_to_udp: bool,
     pub serve_stale: bool,
     pub block_hardcoded_doh: bool,
+    /// Resolve PlayStation/Epic download CDN hostnames via the carrier DNS (nearest edge).
+    #[serde(default = "default_local_cdn_true")]
+    pub local_cdn_dns_enabled: bool,
+    /// Hostnames (exact, suffix, or "*.suffix") resolved via carrier DNS.
+    #[serde(default = "crate::local_cdn::default_local_dns_domains")]
+    pub local_dns_domains: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for DnsConfig {
@@ -331,6 +341,8 @@ impl Default for DnsConfig {
             fallback_to_udp: true,
             serve_stale: true,
             block_hardcoded_doh: true,
+            local_cdn_dns_enabled: true,
+            local_dns_domains: crate::local_cdn::default_local_dns_domains(),
         }
     }
 }
@@ -434,6 +446,15 @@ pub struct CellularCurseConfig {
     pub rules: HashMap<String, HostRule>,
     pub device_policies: HashMap<String, DevicePolicy>,
     pub bypass_domains: Vec<String>,
+    /// Game-server blocks (ip / cidr / country) shown in "سيرفرات الألعاب".
+    #[serde(default)]
+    pub game_server_blocks: Vec<crate::game_servers::GameServerBlock>,
+    /// Per game-server upload/download limits.
+    #[serde(default)]
+    pub game_server_limits: Vec<crate::game_servers::GameServerLimit>,
+    /// Per game-server added delay / jitter.
+    #[serde(default)]
+    pub game_server_delays: Vec<crate::game_servers::GameServerDelay>,
 }
 
 impl Default for CellularCurseConfig {
@@ -454,6 +475,9 @@ impl Default for CellularCurseConfig {
             ui: UiConfig::default(),
             rules: HashMap::new(),
             device_policies: HashMap::new(),
+            game_server_blocks: Vec::new(),
+            game_server_limits: Vec::new(),
+            game_server_delays: Vec::new(),
             bypass_domains: vec![
                 "push.apple.com".to_string(),
                 "init.push.apple.com".to_string(),

@@ -1282,3 +1282,21 @@ pub fn poll_read_fds(fds: &[i32], timeout_ms: i32) -> i32 {
         0
     }
 }
+
+/// Read-only SCDynamicStore dump of per-service DNS servers (iOS/macOS).
+/// Lines: "<service-id>|<interface>|<server>". Empty on other platforms.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub fn sc_copy_dns_servers_text() -> String {
+    let mut buf = vec![0u8; 8192];
+    let n = unsafe { np_sc_copy_dns_servers(buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if n <= 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).to_string()
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+extern "C" {
+    fn np_sc_copy_dns_servers(buf: *mut c_char, buf_len: usize) -> i32;
+}

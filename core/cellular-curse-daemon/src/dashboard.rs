@@ -299,6 +299,39 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
         <div class="row"><label>محرك TCP الذكي للهوتسبوت (smoltcp — سرعة تحميل قصوى)<div class="sub">Window Scaling + إعادة إرسال ذكية + Cubic للـ PlayStation و iPad (عطّله للرجوع فوراً للجسر القديم)</div></label><input type="checkbox" id="utun_hotspot_smoltcp"></div>
         <div class="row"><label>محرك TCP الذكي للآيفون (smoltcp — اختياري)<div class="sub">اختياري لمسار utun على الآيفون نفسه (مُعطّل افتراضياً لأن مسار الآيفون سريع أصلاً)</div></label><input type="checkbox" id="utun_iphone_smoltcp"></div>
         <div class="row"><label>إحصاءات النفق الحية</label><span class="mono sub" id="utunStats">—</span></div>
+        <div class="row"><label>DNS محلي لخوادم التنزيل القريبة (PlayStation / Fortnite)<div class="sub">يحل نطاقات تنزيل Sony وEpic عبر DNS شركة الاتصالات ليختار الـ CDN أقرب خادم (الرياض/الدمام أو كاش المشغّل). عند التعذر يرجع إلى DNS المشفّر المعتاد. يمر عبر AdBlock كالمعتاد.</div></label><input type="checkbox" id="local_cdn_dns_enabled"></div>
+        <div class="row"><label>نطاقات CDN المحلية (مفصولة بفاصلة)</label><input type="text" id="local_dns_domains" style="width:55%"></div>
+        <div class="row"><label>إضافة / حذف نطاق<div class="sub">تشمل القائمة خوادم تنزيل PlayStation وEpic وخدمات الألعاب (PSN وEpic/Fortnite وActivision/CoD وEA وUbisoft وRiot). تُحفظ في config.toml ولا تغيّرها الإعدادات المسبقة.</div></label><div style="display:flex;gap:6px"><input type="text" id="local_dns_new" placeholder="*.ea.com" style="width:160px"><button class="btn" onclick="addLocalDnsDomain()">إضافة</button><button class="btn" onclick="removeLocalDnsDomain()">حذف</button></div></div>
+        <div class="row"><label>حالة DNS المشغّل و smoltcp</label><span class="mono sub" id="localCdnStats">—</span></div>
+      </div>
+
+      <div class="card">
+        <h2>سيرفرات الألعاب</h2>
+        <div class="sub">بطاقة لكل سيرفر UDP نشط (الهوتسبوت والآيفون): العلم والدولة، العنوان، الجهاز، البنق الحي، وحركة الرفع والتنزيل. الحظر وحدود السرعة والتأخير والتذبذب تُحفظ في config.toml وتبقى بعد إعادة التشغيل.</div>
+        <style>
+          .gs-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;margin-top:10px}
+          .gs-card{background:#121826;border:1px solid #243049;border-radius:16px;padding:12px 14px;color:#e8eefc}
+          .gs-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+          .gs-flag{font-size:28px;line-height:1}
+          .gs-ip{font-family:ui-monospace,monospace;font-size:15px;direction:ltr;text-align:left}
+          .gs-meta{color:#9fb0cc;font-size:12px;margin-top:4px}
+          .gs-ping{border-radius:999px;padding:3px 10px;font-weight:700;font-size:13px}
+          .gs-ping.g{background:#123d2a;color:#5dffa8}.gs-ping.y{background:#3d3412;color:#ffe08a}.gs-ping.r{background:#3d1616;color:#ff8d8d}.gs-ping.n{background:#222a3a;color:#9fb0cc}
+          .gs-traffic{display:flex;gap:10px;margin-top:8px;font-size:12px;color:#c9d6ee}
+          .gs-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+          .gs-chip{background:#1c2740;border:1px solid #314266;border-radius:999px;padding:2px 8px;font-size:11px}
+          .gs-actions{display:flex;gap:8px;margin-top:10px}
+          .gs-sheet{display:none;margin-top:10px;border-top:1px solid #243049;padding-top:10px}
+          .gs-sheet.open{display:block}
+          .gs-group{margin:8px 0;padding:8px;border-radius:12px;background:#0d1320}
+          .gs-group h3{margin:0 0 6px;font-size:13px;color:#d5e2ff}
+          .gs-line{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0;font-size:12px}
+          .gs-line input[type=number]{width:72px}
+          .gs-toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#1b2740;color:#fff;padding:8px 14px;border-radius:10px;display:none;z-index:50}
+        </style>
+        <div id="gameServersBox" class="gs-grid"><div class="sub">لا توجد اتصالات ألعاب UDP نشطة</div></div>
+        <div id="gameServersRules" class="sub" style="margin-top:10px"></div>
+        <div id="gsToast" class="gs-toast"></div>
       </div>
 
       <div class="card">
@@ -470,6 +503,9 @@ function hydrateForm(cfg){
   document.getElementById('utun_drop_v6').checked=!!ut.drop_ipv6_in_tunnel;
   document.getElementById('utun_hotspot_router').checked=ut.hotspot_router_enabled!==false;
   document.getElementById('utun_hotspot_smoltcp').checked=ut.hotspot_smoltcp_enabled!==false;
+  const dnsc=cfg.dns||{};
+  document.getElementById('local_cdn_dns_enabled').checked=dnsc.local_cdn_dns_enabled!==false;
+  document.getElementById('local_dns_domains').value=(dnsc.local_dns_domains||[]).join(', ');
   document.getElementById('utun_iphone_smoltcp').checked=!!ut.utun_smoltcp_enabled;
   document.getElementById('dpi_iphone').checked=!!cfg.antidpi.enabled_iphone;
   document.getElementById('dpi_clients').checked=!!cfg.antidpi.enabled_clients;
@@ -697,7 +733,12 @@ async function refresh(syncForm=false){
     const us=d.utun_status||{};
     const ub=document.getElementById('utunBadge');
     if(ub){ub.className='pill '+(us.active?'ok':(us.last_error?'danger':'warn'));ub.textContent=us.active?(us.ifname||'نشط'):(us.last_error?'خطأ':'متوقف');}
+    renderGameServers(d);
     const ust=document.getElementById('utunStats');
+    const lcd=d.local_cdn_dns||{};
+    const sf=d.smoltcp_flows||{};
+    const lcs=document.getElementById('localCdnStats');
+    if(lcs){const tops=(sf.top_flows||[]).slice(0,4).map(f=>`${f.client}→${f.domain||f.remote} ${Math.round((f.recent_kbps||0)/8)}KB/s rtt:${f.rtt_ms||0}ms flight:${Math.round((f.in_flight_bytes||0)/1024)}KB retr:${f.retransmits||0} buf:${f.tx_buf_kb}K`).join(' | ');lcs.textContent=`${lcd.enabled?'مفعّل':'معطّل'} • DNS المشغّل: ${(lcd.carrier_dns_servers||[]).join(', ')||'غير موجود'} (${lcd.carrier_dns_source||''}) • محلي:${lcd.local_resolved_queries||0} • رجوع:${lcd.fallback_upstream_queries||0} • جلسات smoltcp:${sf.total_sessions||0} (نشطة كبيرة:${sf.bulk_sessions||0}) • المخزن التالي:${sf.next_tx_buf_kb||0}K/${sf.next_rx_buf_kb||0}K${tops?' • '+tops:''}`;}
     if(ust){ust.textContent=us.active?`${us.ifname} (${us.tunnel_ip}) • RX:${us.packets_rx||0} TX:${us.packets_tx||0} DNS:${us.dns_intercepted||0} TCP:${us.tcp_sessions||0} UDP:${us.udp_sessions||0} • راوتر الهوتسبوت:${us.hotspot_router_active?'نشط':'متوقف'} (عملاء:${us.hotspot_clients_learned||0} HS:${us.hotspot_packets_rx||0}/${us.hotspot_packets_tx||0})`:(us.last_error||'متوقف');}
     document.getElementById('sysInfo').textContent=`${d.capabilities.hw_machine||d.capabilities.target_os} • Uplink: ${d.capabilities.detected_uplink} • ${d.last_pf_message}`;
     const b=document.getElementById('statusBadge');
@@ -766,6 +807,9 @@ async function applyConfig(){
     hotspot_smoltcp_enabled:document.getElementById('utun_hotspot_smoltcp').checked,
     utun_smoltcp_enabled:document.getElementById('utun_iphone_smoltcp').checked
   };
+  currentCfg.dns=currentCfg.dns||{};
+  currentCfg.dns.local_cdn_dns_enabled=document.getElementById('local_cdn_dns_enabled').checked;
+  currentCfg.dns.local_dns_domains=document.getElementById('local_dns_domains').value.split(',').map(s=>s.trim()).filter(s=>s.length>0);
   currentCfg.antidpi.enabled_iphone=document.getElementById('dpi_iphone').checked;
   currentCfg.antidpi.enabled_clients=document.getElementById('dpi_clients').checked;
   currentCfg.antidpi.mode=document.getElementById('dpi_mode').value;
@@ -902,6 +946,101 @@ async function updateAdBlockLists(){await api('/api/adblock/update','POST',{});t
 async function clearLogs(){await api('/api/logs/clear','POST',{});toast('تم مسح السجل');await refresh(false);}
 async function runSpeedTest(){document.getElementById('speedResult').textContent='جارٍ تنشيط الراديو وقياس السرعة...';await api('/api/speedtest','POST',{streams:4});toast('اكتمل اختبار السرعة');await refresh(false);}
 refresh(true);setInterval(()=>refresh(false),2000);
+
+function gsFlag(cc){
+  if(!cc || cc.length!==2) return '🌐';
+  const A=0x1F1E6; const c=cc.toUpperCase();
+  const a=c.charCodeAt(0), b=c.charCodeAt(1);
+  if(a<65||a>90||b<65||b>90) return '🌐';
+  return String.fromCodePoint(A+a-65, A+b-65);
+}
+function gsPingClass(ms){ if(ms==null) return 'n'; if(ms<50) return 'g'; if(ms<100) return 'y'; return 'r'; }
+function gsToast(msg){ const el=document.getElementById('gsToast'); if(!el) return; el.textContent=msg; el.style.display='block'; clearTimeout(window.__gsToastT); window.__gsToastT=setTimeout(()=>el.style.display='none',2200); }
+async function gsPost(body){
+  const r=await api('/api/game-servers','POST',body);
+  gsToast(r.ok?(r.message||'تم'):(r.error||'فشل'));
+  refresh(false);
+  return r;
+}
+function gsCardAction(ip, action){ return gsPost({action:action, kind:'ip', value:ip}); }
+function gsToggleSheet(ip){ const el=document.getElementById('gs-sheet-'+ip.replace(/\./g,'-')); if(el) el.classList.toggle('open'); }
+function gsNum(id){ const el=document.getElementById(id); return Math.max(0, parseInt((el&&el.value)||'0',10)||0); }
+function gsApplyLimit(ip){ const k=ip.replace(/\./g,'-'); gsPost({action:'limit',kind:'ip',value:ip,download_bps:gsNum('gs-dl-'+k)*1024,upload_bps:gsNum('gs-ul-'+k)*1024}); }
+function gsApplyDelay(ip){
+  const k=ip.replace(/\./g,'-');
+  gsPost({action:'delay',kind:'ip',value:ip,
+    up_delay_ms:gsNum('gs-upd-'+k), up_jitter_ms:gsNum('gs-upj-'+k), up_jitter_mode:(document.getElementById('gs-upm-'+k)||{}).value||'uniform',
+    down_delay_ms:gsNum('gs-dnd-'+k), down_jitter_ms:gsNum('gs-dnj-'+k), down_jitter_mode:(document.getElementById('gs-dnm-'+k)||{}).value||'uniform'});
+}
+function gsReset(ip, cc){
+  if(!confirm('إعادة ضبط كل قواعد هذا السيرفر؟')) return;
+  gsPost({action:'unblock',kind:'ip',value:ip});
+  gsPost({action:'remove_limit',kind:'ip',value:ip});
+  gsPost({action:'remove_delay',kind:'ip',value:ip});
+  if(cc) gsPost({action:'unblock',kind:'country',value:cc});
+}
+function gsPreset(ip, dir, delay, jitter){
+  const k=ip.replace(/\./g,'-');
+  const d=document.getElementById((dir==='up'?'gs-upd-':'gs-dnd-')+k);
+  const j=document.getElementById((dir==='up'?'gs-upj-':'gs-dnj-')+k);
+  if(d) d.value=delay; if(j) j.value=jitter;
+}
+function gsPick(ip){ gsToggleSheet(ip); }
+function renderGameServers(d){
+  const gs=d.game_servers||{flows:[],blocks:[],limits:[],delays:[]};
+  const box=document.getElementById('gameServersBox');
+  if(!box)return;
+  const open={};
+  box.querySelectorAll('.gs-sheet.open').forEach(el=>open[el.id]=true);
+  const flows=gs.flows||[];
+  if(!flows.length){ box.innerHTML='<div class="sub">لا توجد اتصالات ألعاب UDP نشطة</div>'; }
+  else {
+    box.innerHTML=flows.map(f=>{
+      const ip=String(f.server_ip);
+      const k=ip.replace(/\./g,'-');
+      const chips=[];
+      (gs.blocks||[]).forEach(b=>{ if((b.kind==='ip'&&b.value===ip)||(b.kind==='country'&&b.value===f.country_code)||(b.kind==='cidr')) chips.push('حظر '+b.kind+' '+b.value); });
+      (gs.limits||[]).forEach(l=>{ if(l.value===ip||l.kind==='cidr') chips.push('حد ↓'+Math.round((l.download_bps||0)/1024)+' ↑'+Math.round((l.upload_bps||0)/1024)+' KB/s'); });
+      (gs.delays||[]).forEach(x=>{ if(x.value===ip||x.kind==='cidr') chips.push('رفع '+(x.up_delay_ms||0)+'±'+(x.up_jitter_ms||0)+' / تنزيل '+(x.down_delay_ms||0)+'±'+(x.down_jitter_ms||0)+' ms'); });
+      const ping=f.latency_ms==null?'—':(Math.round(f.latency_ms)+' ms');
+      const up=((f.bytes_up||0)/1024).toFixed(1), down=((f.bytes_down||0)/1024).toFixed(1);
+      return '<div class="gs-card">'+
+        '<div class="gs-top"><div style="display:flex;gap:10px;align-items:center"><span class="gs-flag">'+gsFlag(f.country_code)+'</span><div><div class="gs-ip">'+f.server+'</div><div class="gs-meta">'+(f.country_ar||'')+' ('+(f.country_code||'—')+') • '+f.device+'</div></div></div>'+
+        '<span class="gs-ping '+gsPingClass(f.latency_ms)+'">'+ping+'</span></div>'+
+        '<div class="gs-traffic"><span>↑ '+up+' KB</span><span>↓ '+down+' KB</span><span>حزم '+f.packets+'</span>'+(f.blocked?'<span>• محظور</span>':'')+'</div>'+
+        '<div class="gs-chips">'+chips.map(c=>'<span class="gs-chip">'+c+'</span>').join('')+'</div>'+
+        '<div class="gs-actions"><button class="btn" onclick="gsToggleSheet(\''+ip+'\')">التحكم</button><button class="btn" onclick="gsReset(\''+ip+'\',\''+f.country_code+'\')">إعادة ضبط</button></div>'+
+        '<div class="gs-sheet '+(open['gs-sheet-'+k]?'open':'')+'" id="gs-sheet-'+k+'">'+
+          '<div class="gs-group"><h3>الحظر</h3><div class="gs-line">'+
+            '<button class="btn" onclick="gsCardAction(\''+ip+'\',\'block\')">حظر هذا السيرفر</button>'+
+            '<button class="btn" onclick="gsPost({action:\'block\',kind:\'country\',value:\''+f.country_code+'\'})">حظر الدولة '+f.country_code+'</button>'+
+            '<button class="btn" onclick="gsCardAction(\''+ip+'\',\'unblock\')">إلغاء حظر السيرفر</button>'+
+            '<button class="btn" onclick="gsPost({action:\'unblock\',kind:\'country\',value:\''+f.country_code+'\'})">إلغاء حظر الدولة</button>'+
+          '</div></div>'+
+          '<div class="gs-group"><h3>حدود السرعة (KB/s)</h3><div class="gs-line">تنزيل <input type="number" id="gs-dl-'+k+'" min="0" value="0"> رفع <input type="number" id="gs-ul-'+k+'" min="0" value="0">'+
+            '<button class="btn" onclick="gsApplyLimit(\''+ip+'\')">تطبيق</button>'+
+            '<button class="btn" onclick="gsCardAction(\''+ip+'\',\'remove_limit\')">إزالة الحد</button></div></div>'+
+          '<div class="gs-group"><h3>التأخير والتذبذب — رفع</h3>'+
+            '<div class="gs-line"><button class="btn" onclick="gsPreset(\''+ip+'\',\'up\',0,0)">بدون</button><button class="btn" onclick="gsPreset(\''+ip+'\',\'up\',30,5)">خفيف</button><button class="btn" onclick="gsPreset(\''+ip+'\',\'up\',80,15)">متوسط</button><button class="btn" onclick="gsPreset(\''+ip+'\',\'up\',150,40)">عالٍ</button></div>'+
+            '<div class="gs-line">تأخير <input type="range" min="0" max="500" value="0" oninput="document.getElementById(\'gs-upd-'+k+'\').value=this.value"><input type="number" id="gs-upd-'+k+'" min="0" max="500" value="0"> ms '+
+            'تذبذب <input type="range" min="0" max="500" value="0" oninput="document.getElementById(\'gs-upj-'+k+'\').value=this.value"><input type="number" id="gs-upj-'+k+'" min="0" max="500" value="0"> ms '+
+            '<select id="gs-upm-'+k+'"><option value="uniform">منتظم</option><option value="gaussian">غاوسي</option><option value="burst">دفعات</option></select></div></div>'+
+          '<div class="gs-group"><h3>التأخير والتذبذب — تنزيل</h3>'+
+            '<div class="gs-line"><button class="btn" onclick="gsPreset(\''+ip+'\',\'down\',0,0)">بدون</button><button class="btn" onclick="gsPreset(\''+ip+'\',\'down\',30,5)">خفيف</button><button class="btn" onclick="gsPreset(\''+ip+'\',\'down\',80,15)">متوسط</button><button class="btn" onclick="gsPreset(\''+ip+'\',\'down\',150,40)">عالٍ</button></div>'+
+            '<div class="gs-line">تأخير <input type="range" min="0" max="500" value="0" oninput="document.getElementById(\'gs-dnd-'+k+'\').value=this.value"><input type="number" id="gs-dnd-'+k+'" min="0" max="500" value="0"> ms '+
+            'تذبذب <input type="range" min="0" max="500" value="0" oninput="document.getElementById(\'gs-dnj-'+k+'\').value=this.value"><input type="number" id="gs-dnj-'+k+'" min="0" max="500" value="0"> ms '+
+            '<select id="gs-dnm-'+k+'"><option value="uniform">منتظم</option><option value="gaussian">غاوسي</option><option value="burst">دفعات</option></select></div>'+
+            '<div class="gs-line"><button class="btn" onclick="gsApplyDelay(\''+ip+'\')">تطبيق التأخير</button><button class="btn" onclick="gsCardAction(\''+ip+'\',\'remove_delay\')">إزالة التأخير</button></div></div>'+
+        '</div></div>';
+    }).join('');
+  }
+  const rules=document.getElementById('gameServersRules');
+  if(rules){rules.textContent='القواعد المحفوظة — محظور: '+((gs.blocks||[]).map(b=>b.kind+':'+b.value).join('، ')||'—')+' | حدود: '+((gs.limits||[]).map(l=>l.value+' ↓'+Math.round((l.download_bps||0)/1024)+' ↑'+Math.round((l.upload_bps||0)/1024)+'KB/s').join('، ')||'—')+' | تأخير: '+((gs.delays||[]).map(x=>x.value+' رفع '+(x.up_delay_ms||0)+'/'+(x.up_jitter_ms||0)+' تنزيل '+(x.down_delay_ms||0)+'/'+(x.down_jitter_ms||0)).join('، ')||'—');}
+}
+
+function localDnsList(){return document.getElementById('local_dns_domains').value.split(',').map(s=>s.trim()).filter(s=>s.length>0);}
+function addLocalDnsDomain(){const v=document.getElementById('local_dns_new').value.trim().toLowerCase();if(!v)return;const l=localDnsList();if(!l.includes(v))l.push(v);document.getElementById('local_dns_domains').value=l.join(', ');document.getElementById('local_dns_new').value='';}
+function removeLocalDnsDomain(){const v=document.getElementById('local_dns_new').value.trim().toLowerCase();if(!v)return;document.getElementById('local_dns_domains').value=localDnsList().filter(s=>s.toLowerCase()!==v).join(', ');document.getElementById('local_dns_new').value='';}
 </script>
 </body>
 </html>
