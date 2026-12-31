@@ -216,6 +216,7 @@ mod ffi {
         ) -> i32;
         fn np_interface_mac(ifname: *const c_char, mac_out: *mut u8) -> i32;
         fn np_bind_udp_reuse_v4(ipv4_be: u32, port: u16, err_out: *mut i32) -> i32;
+        fn np_bind_udp_reuse_v6_ll(ifname: *const c_char, port: u16, err_out: *mut i32) -> i32;
         fn np_open_bpf_iface(
             ifname: *const c_char,
             buflen_out: *mut i32,
@@ -554,6 +555,13 @@ mod ffi {
         if fd >= 0 { Ok(fd) } else { Err(err) }
     }
 
+    pub fn bind_udp_reuse_v6_ll(ifname: &str, port: u16) -> Result<i32, i32> {
+        let c_name = CString::new(ifname).map_err(|_| 22)?;
+        let mut err = 0i32;
+        let fd = unsafe { np_bind_udp_reuse_v6_ll(c_name.as_ptr(), port, &mut err) };
+        if fd >= 0 { Ok(fd) } else { Err(err) }
+    }
+
     pub fn interface_mac(ifname: &str) -> Option<[u8; 6]> {
         let c_if = CString::new(ifname).ok()?;
         let mut mac = [0u8; 6];
@@ -812,6 +820,10 @@ mod ffi {
     }
 
     pub fn bind_udp_reuse_v4(_ip: std::net::Ipv4Addr, _port: u16) -> Result<i32, i32> {
+        Err(38)
+    }
+
+    pub fn bind_udp_reuse_v6_ll(_ifname: &str, _port: u16) -> Result<i32, i32> {
         Err(38)
     }
 
@@ -1217,4 +1229,8 @@ mod nat64_tests {
 
 pub fn bind_udp_reuse_v4(ip: std::net::Ipv4Addr, port: u16) -> Result<i32, i32> {
     ffi::bind_udp_reuse_v4(ip, port)
+}
+
+pub fn bind_udp_reuse_v6_ll(ifname: &str, port: u16) -> Result<i32, i32> {
+    ffi::bind_udp_reuse_v6_ll(ifname, port)
 }

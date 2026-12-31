@@ -414,6 +414,7 @@ struct TunnelResourceGuard {
     fd: i32,
     bpf_fd: i32,
     gw_dns_sink_fd: i32,
+    gw_dns_sink_v6_fd: i32,
     ifname: String,
     hotspot_if: String,
     restore_clients_v6: bool,
@@ -428,6 +429,10 @@ impl Drop for TunnelResourceGuard {
             &self.hotspot_if,
             self.restore_clients_v6,
         );
+        if self.gw_dns_sink_v6_fd >= 0 {
+            darwin::close_fd(self.gw_dns_sink_v6_fd);
+            self.gw_dns_sink_v6_fd = -1;
+        }
         if self.gw_dns_sink_fd >= 0 {
             darwin::close_fd(self.gw_dns_sink_fd);
             self.gw_dns_sink_fd = -1;
@@ -697,6 +702,11 @@ pub fn start_utun_tunnel(
     } else {
         -1
     };
+    let gw_dns_sink_v6_fd = if hotspot_router_active {
+        darwin::bind_udp_reuse_v6_ll(&hs_if_name, 53).unwrap_or(-1)
+    } else {
+        -1
+    };
     let flag_for_err = forwarding_flag_path.clone();
     let hs_if_for_err = hs_if_name.clone();
     let restore_v6_on_exit = !worker_block_clients_ipv6;
@@ -707,6 +717,7 @@ pub fn start_utun_tunnel(
                 fd,
                 bpf_fd,
                 gw_dns_sink_fd,
+                gw_dns_sink_v6_fd,
                 ifname: worker_ifname,
                 hotspot_if: hs_if_name,
                 restore_clients_v6: restore_v6_on_exit,
@@ -717,6 +728,7 @@ pub fn start_utun_tunnel(
                 guard.fd,
                 guard.bpf_fd,
                 guard.gw_dns_sink_fd,
+                guard.gw_dns_sink_v6_fd,
                 bpf_buflen,
                 hotspot_gw_ip,
                 hotspot_subnet,
@@ -747,6 +759,9 @@ pub fn start_utun_tunnel(
         })
         .map_err(|e| {
             restore_ip_forwarding(&flag_for_err, &hs_if_for_err, restore_v6_on_exit);
+            if gw_dns_sink_v6_fd >= 0 {
+                darwin::close_fd(gw_dns_sink_v6_fd);
+            }
             if gw_dns_sink_fd >= 0 {
                 darwin::close_fd(gw_dns_sink_fd);
             }
@@ -1050,6 +1065,17 @@ struct PendingDnsQuery {
     client_ip: Ipv4Addr,
     client_port: u16,
     dst_ip: Ipv4Addr,
+    dst_port: u16,
+    created_at: Instant,
+}
+
+struct PendingDnsQueryV6 {
+    socket: UdpSocket,
+    client_mac: [u8; 6],
+    gw_mac: [u8; 6],
+    client_ip: Ipv6Addr,
+    client_port: u16,
+    dst_ip: Ipv6Addr,
     dst_port: u16,
     created_at: Instant,
 }
@@ -1654,6 +1680,7 @@ fn run_utun_loop(
     fd: i32,
     bpf_fd: i32,
     gw_dns_sink_fd: i32,
+    gw_dns_sink_v6_fd: i32,
     bpf_buflen: usize,
     hotspot_gw_ip: Option<Ipv4Addr>,
     hotspot_subnet: Option<Ipv4Subnet>,
@@ -1688,6 +1715,7 @@ fn run_utun_loop(
     let mut udp_sessions: HashMap<ClientUdpKey, UdpNatSession> = HashMap::new();
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
+    let mut pending_dns_v6: Vec<PendingDnsQueryV6> = Vec::new();
     let mut fake_ip_pool = FakeIpPool::new();
     let mut fake_ip_warmups: Vec<PendingFakeIpWarmup> = Vec::new();
     let mut arp_table: HashMap<Ipv4Addr, [u8; 6]> = HashMap::new();
@@ -1700,11 +1728,13 @@ fn run_utun_loop(
 
         // 0a. Drain best-effort 172.20.10.1:53 sink socket (if bound) so XNU does not deliver
         // unicast hotspot DNS queries to mDNSResponder (prevents duplicate NXDOMAIN replies).
-        if gw_dns_sink_fd >= 0 {
-            for _ in 0..16 {
-                match darwin::bpf_read(gw_dns_sink_fd, &mut udp_rx_buf) {
-                    Ok(n) if n > 0 => {}
-                    _ => break,
+        for sink_fd in [gw_dns_sink_fd, gw_dns_sink_v6_fd] {
+            if sink_fd >= 0 {
+                for _ in 0..16 {
+                    match darwin::bpf_read(sink_fd, &mut udp_rx_buf) {
+                        Ok(n) if n > 0 => {}
+                        _ => break,
+                    }
                 }
             }
         }
@@ -1731,10 +1761,148 @@ fn run_utun_loop(
                                                 .store(arp_table.len(), Ordering::Relaxed);
                                         }
                                     }
-                                    BpfFrame::Ipv6 { src_mac } => {
-                                        if hotspot_gw_mac != Some(src_mac) {
-                                            metrics.ipv6_dropped.fetch_add(1, Ordering::Relaxed);
+                                    BpfFrame::Ipv6 {
+                                        dst_mac,
+                                        src_mac,
+                                        ip_pkt,
+                                    } => {
+                                        // Anti-loop: ignore our own injected IPv6 frames
+                                        if hotspot_gw_mac == Some(src_mac) {
+                                            continue;
                                         }
+                                        if hotspot_gw_mac.is_none()
+                                            && dst_mac != [0xff; 6]
+                                            && (dst_mac[0] & 0x01) == 0
+                                        {
+                                            hotspot_gw_mac = Some(dst_mac);
+                                        }
+                                        let gw_mac = hotspot_gw_mac.unwrap_or(dst_mac);
+                                        if let Some((src_v6, dst_v6, next_hdr, l4)) = parse_ipv6_l4(ip_pkt) {
+                                            if next_hdr == 17 && l4.len() >= 8 {
+                                                // IPv6 UDP
+                                                let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                                                let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                                                let udp_len = u16::from_be_bytes([l4[4], l4[5]]) as usize;
+                                                if dst_port == 53
+                                                    && dns_enabled
+                                                    && udp_len >= 8
+                                                    && udp_len <= l4.len()
+                                                {
+                                                    let dns_payload = &l4[8..udp_len];
+                                                    if let Some(q) = crate::dns::parse_dns_question(dns_payload) {
+                                                        // 1. Strip AAAA (28) / SVCB (64) / HTTPS (65) synchronously over IPv6!
+                                                        if should_strip_hotspot_dns_qtype(q.qtype, hotspot_router_active, block_clients_ipv6) {
+                                                            let empty = crate::dns::build_empty_noerror_response(dns_payload);
+                                                            let resp_v6 = build_ipv6_udp_packet(
+                                                                dst_v6, dst_port, src_v6, src_port, &empty,
+                                                            );
+                                                            let eth = build_eth_ipv6_frame(src_mac, gw_mac, &resp_v6);
+                                                            if darwin::bpf_write(bpf_fd, &eth).is_ok() {
+                                                                metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                                                            }
+                                                            continue;
+                                                        }
+                                                        // 2. Answer IPv4-literal A queries with the literal IPv4 (TTL 60)
+                                                        if q.qtype == 1 {
+                                                            if let Ok(lit_ip) = q.qname.trim().trim_end_matches('.').parse::<Ipv4Addr>() {
+                                                                if let Some(dns_reply) =
+                                                                    crate::dns::build_a_record_response_ttl(dns_payload, lit_ip, 60)
+                                                                {
+                                                                    let resp_v6 = build_ipv6_udp_packet(
+                                                                        dst_v6, dst_port, src_v6, src_port, &dns_reply,
+                                                                    );
+                                                                    let eth = build_eth_ipv6_frame(src_mac, gw_mac, &resp_v6);
+                                                                    if darwin::bpf_write(bpf_fd, &eth).is_ok() {
+                                                                        metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                                                                    }
+                                                                    continue;
+                                                                }
+                                                            }
+                                                        }
+                                                        // 3. Path-2 Fake-IP synchronous reply for A queries (pornhub.com, phncdn.com, etc.)
+                                                        if hotspot_router_active
+                                                            && q.qtype == 1
+                                                            && FakeIpPool::should_use_fake_ip(&q.qname, bypass_domains)
+                                                        {
+                                                            let fake_ip = fake_ip_pool.get_or_alloc(&q.qname);
+                                                            if let Some(dns_reply) =
+                                                                crate::dns::build_a_record_response_ttl(dns_payload, fake_ip, 30)
+                                                            {
+                                                                let resp_v6 = build_ipv6_udp_packet(
+                                                                    dst_v6, dst_port, src_v6, src_port, &dns_reply,
+                                                                );
+                                                                let eth = build_eth_ipv6_frame(src_mac, gw_mac, &resp_v6);
+                                                                if darwin::bpf_write(bpf_fd, &eth).is_ok() {
+                                                                    metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                                                                }
+                                                                if fake_ip_warmups.len() < 128 {
+                                                                    if let Ok(wsock) = UdpSocket::bind("127.0.0.1:0") {
+                                                                        let _ = wsock.set_nonblocking(true);
+                                                                        let target = SocketAddr::V4(SocketAddrV4::new(
+                                                                            Ipv4Addr::LOCALHOST,
+                                                                            dns_port,
+                                                                        ));
+                                                                        if wsock.send_to(dns_payload, target).is_ok() {
+                                                                            fake_ip_warmups.push(PendingFakeIpWarmup {
+                                                                                socket: wsock,
+                                                                                fake_ip,
+                                                                                created_at: Instant::now(),
+                                                                            });
+                                                                        }
+                                                                    }
+                                                                }
+                                                                continue;
+                                                            }
+                                                        }
+                                                    }
+                                                    // 4. All other IPv6 DNS queries (bypass domains, TXT, CNAME, PTR, etc.) -> Smart DNS
+                                                    if pending_dns_v6.len() < 256 {
+                                                        if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+                                                            let _ = sock.set_nonblocking(true);
+                                                            let target = SocketAddr::V4(SocketAddrV4::new(
+                                                                Ipv4Addr::LOCALHOST,
+                                                                dns_port,
+                                                            ));
+                                                            if sock.send_to(dns_payload, target).is_ok() {
+                                                                pending_dns_v6.push(PendingDnsQueryV6 {
+                                                                    socket: sock,
+                                                                    client_mac: src_mac,
+                                                                    gw_mac,
+                                                                    client_ip: src_v6,
+                                                                    client_port: src_port,
+                                                                    dst_ip: dst_v6,
+                                                                    dst_port,
+                                                                    created_at: Instant::now(),
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                    continue;
+                                                }
+                                            } else if next_hdr == 6 && l4.len() >= 20 {
+                                                // IPv6 TCP/53: send TCP RST so client immediately falls back to UDP/53
+                                                let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                                                let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                                                let seq_num = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                                                let flags = l4[13];
+                                                if dst_port == 53 && dns_enabled && (flags & 0x02) != 0 {
+                                                    let rst_v6 = build_ipv6_tcp_rst_packet(
+                                                        dst_v6,
+                                                        dst_port,
+                                                        src_v6,
+                                                        src_port,
+                                                        seq_num.wrapping_add(1),
+                                                    );
+                                                    let eth = build_eth_ipv6_frame(src_mac, gw_mac, &rst_v6);
+                                                    let _ = darwin::bpf_write(bpf_fd, &eth);
+                                                    continue;
+                                                }
+                                            } else if next_hdr == 58 {
+                                                // ICMPv6 (NDP RS/RA/NS/NA): leave untouched!
+                                                continue;
+                                            }
+                                        }
+                                        metrics.ipv6_dropped.fetch_add(1, Ordering::Relaxed);
                                     }
                                     BpfFrame::Ipv4 {
                                         dst_mac,
@@ -2312,6 +2480,34 @@ fn run_utun_loop(
             }
             pending_dns = keep_dns;
         }
+        if !pending_dns_v6.is_empty() && bpf_fd >= 0 {
+            let mut keep_dns_v6 = Vec::with_capacity(pending_dns_v6.len());
+            for q in pending_dns_v6 {
+                match q.socket.recv(&mut udp_rx_buf) {
+                    Ok(n) if n > 0 => {
+                        did_work = true;
+                        let resp_v6 = build_ipv6_udp_packet(
+                            q.dst_ip,
+                            q.dst_port,
+                            q.client_ip,
+                            q.client_port,
+                            &udp_rx_buf[..n],
+                        );
+                        let eth = build_eth_ipv6_frame(q.client_mac, q.gw_mac, &resp_v6);
+                        if darwin::bpf_write(bpf_fd, &eth).is_ok() {
+                            metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if q.created_at.elapsed() < Duration::from_secs(4) {
+                            keep_dns_v6.push(q);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pending_dns_v6 = keep_dns_v6;
+        }
 
         // 2c. Poll background Fake-IP real-IP warmups (for Hotspot UDP flows)
         if !fake_ip_warmups.is_empty() {
@@ -2739,6 +2935,134 @@ pub fn parse_bpf_dns_queries<'a>(buf: &'a [u8], gateway_ip: Ipv4Addr) -> Vec<Bpf
     hits
 }
 
+
+/// Parses an IPv6 packet, safely skipping standard extension headers (Hop-by-Hop, Routing,
+/// Destination Options), and returns (src_ip, dst_ip, next_header, l4_payload).
+pub fn parse_ipv6_l4(ip_pkt: &[u8]) -> Option<(Ipv6Addr, Ipv6Addr, u8, &[u8])> {
+    if ip_pkt.len() < 40 || (ip_pkt[0] >> 4) != 6 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([ip_pkt[4], ip_pkt[5]]) as usize;
+    let total_end = (40 + payload_len).min(ip_pkt.len());
+    let mut next_hdr = ip_pkt[6];
+    let mut src_bytes = [0u8; 16];
+    let mut dst_bytes = [0u8; 16];
+    src_bytes.copy_from_slice(&ip_pkt[8..24]);
+    dst_bytes.copy_from_slice(&ip_pkt[24..40]);
+    let src_ip = Ipv6Addr::from(src_bytes);
+    let dst_ip = Ipv6Addr::from(dst_bytes);
+    let mut off = 40usize;
+    for _ in 0..8 {
+        match next_hdr {
+            0 | 43 | 60 => {
+                if off + 2 > total_end {
+                    return None;
+                }
+                let ext_len = (ip_pkt[off + 1] as usize + 1) * 8;
+                next_hdr = ip_pkt[off];
+                off = off.checked_add(ext_len)?;
+                if off > total_end {
+                    return None;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some((src_ip, dst_ip, next_hdr, &ip_pkt[off..total_end]))
+}
+
+/// Computes the RFC 8200 IPv6 upper-layer pseudo-header + transport segment checksum.
+pub fn ipv6_transport_checksum(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, next_hdr: u8, segment: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let s = src_ip.octets();
+    let d = dst_ip.octets();
+    for chunk in s.chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    for chunk in d.chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    let len_be = (segment.len() as u32).to_be_bytes();
+    sum += u16::from_be_bytes([len_be[0], len_be[1]]) as u32;
+    sum += u16::from_be_bytes([len_be[2], len_be[3]]) as u32;
+    sum += next_hdr as u32;
+    let mut i = 0usize;
+    while i + 1 < segment.len() {
+        sum += u16::from_be_bytes([segment[i], segment[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < segment.len() {
+        sum += (segment[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Builds an IPv6 + UDP packet with a valid RFC 8200 mandatory UDP checksum (0x0000 -> 0xFFFF).
+pub fn build_ipv6_udp_packet(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let mut pkt = vec![0u8; 40 + 8 + payload.len()];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[6] = 17; // UDP
+    pkt[7] = 64; // Hop Limit
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[48..].copy_from_slice(payload);
+    let mut csum = ipv6_transport_checksum(src_ip, dst_ip, 17, &pkt[40..]);
+    if csum == 0 {
+        csum = 0xffff;
+    }
+    pkt[46..48].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+/// Builds an IPv6 + TCP RST|ACK packet (used to bounce IPv6 TCP/53 back to UDP/53).
+pub fn build_ipv6_tcp_rst_packet(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    ack_num: u32,
+) -> Vec<u8> {
+    let mut pkt = vec![0u8; 40 + 20];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&20u16.to_be_bytes());
+    pkt[6] = 6; // TCP
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[48..52].copy_from_slice(&ack_num.to_be_bytes());
+    pkt[52] = 0x50; // 20-byte TCP header
+    pkt[53] = 0x14; // RST | ACK
+    let csum = ipv6_transport_checksum(src_ip, dst_ip, 6, &pkt[40..]);
+    pkt[56..58].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+/// Wraps an IPv6 packet in a 14-byte Ethernet II frame (EtherType 0x86DD).
+pub fn build_eth_ipv6_frame(dst_mac: [u8; 6], src_mac: [u8; 6], ipv6_pkt: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(14 + ipv6_pkt.len());
+    frame.extend_from_slice(&dst_mac);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&[0x86, 0xdd]);
+    frame.extend_from_slice(ipv6_pkt);
+    frame
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum BpfFrame<'a> {
     Arp {
@@ -2753,7 +3077,9 @@ pub enum BpfFrame<'a> {
         ip_pkt: &'a [u8],
     },
     Ipv6 {
+        dst_mac: [u8; 6],
         src_mac: [u8; 6],
+        ip_pkt: &'a [u8],
     },
 }
 
@@ -2786,7 +3112,11 @@ pub fn parse_bpf_frames<'a>(buf: &'a [u8]) -> Vec<BpfFrame<'a>> {
                     ip_pkt: &frame[14..],
                 });
             } else if ethertype == 0x86dd && frame.len() >= 14 + 40 {
-                frames.push(BpfFrame::Ipv6 { src_mac });
+                frames.push(BpfFrame::Ipv6 {
+                    dst_mac,
+                    src_mac,
+                    ip_pkt: &frame[14..],
+                });
             } else if ethertype == 0x0806 && frame.len() >= 14 + 28 {
                 let arp = &frame[14..];
                 let htype = u16::from_be_bytes([arp[0], arp[1]]);
@@ -3180,7 +3510,14 @@ mod tests {
 
         let parsed = parse_bpf_frames(&bpf_buf);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0], BpfFrame::Ipv6 { src_mac: client_mac });
+        match &parsed[0] {
+            BpfFrame::Ipv6 { dst_mac, src_mac, ip_pkt } => {
+                assert_eq!(*dst_mac, gw_mac);
+                assert_eq!(*src_mac, client_mac);
+                assert_eq!(ip_pkt.len(), 40);
+            }
+            other => panic!("expected Ipv6, got {:?}", other),
+        }
     }
 
 
@@ -3323,6 +3660,50 @@ mod tests {
 
         let valid = crate::dns::build_a_record_response_ttl(&query, Ipv4Addr::new(66, 254, 114, 41), 60).unwrap();
         assert!(crate::dns::is_usable_dns_ip_response(&valid));
+    }
+
+
+    #[test]
+    fn ipv6_udp_dns_reply_and_checksum_verify_rfc8200() {
+        // Exact link-local addresses from on-device bridge100 capture:
+        // client fe80::18ed:2dcd:d4f9:84cd:57656 -> gw fe80::8869:45ff:fe9a:5164:53
+        let gw_v6: Ipv6Addr = "fe80::8869:45ff:fe9a:5164".parse().unwrap();
+        let client_v6: Ipv6Addr = "fe80::18ed:2dcd:d4f9:84cd".parse().unwrap();
+        // Query: A? pornhub.com. (odd-length DNS reply payload)
+        let query = vec![
+            0x16, 0x11, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            7, b'p', b'o', b'r', b'n', b'h', b'u', b'b', 3, b'c', b'o', b'm', 0,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        let dns_reply = crate::dns::build_a_record_response_ttl(&query, Ipv4Addr::new(198, 19, 0, 1), 30).unwrap();
+        let pkt = build_ipv6_udp_packet(gw_v6, 53, client_v6, 57656, &dns_reply);
+        assert_eq!(pkt[0] >> 4, 6);
+        assert_eq!(pkt[6], 17);
+        let csum = u16::from_be_bytes([pkt[46], pkt[47]]);
+        assert_ne!(csum, 0, "IPv6 UDP checksum must never be 0");
+        assert_eq!(ipv6_transport_checksum(gw_v6, client_v6, 17, &pkt[40..]), 0);
+
+        let (s, d, nh, l4) = parse_ipv6_l4(&pkt).unwrap();
+        assert_eq!(s, gw_v6);
+        assert_eq!(d, client_v6);
+        assert_eq!(nh, 17);
+        assert_eq!(&l4[8..], dns_reply.as_slice());
+
+        let eth = build_eth_ipv6_frame([0xaa; 6], [0xbb; 6], &pkt);
+        assert_eq!(&eth[0..6], &[0xaa; 6]);
+        assert_eq!(&eth[6..12], &[0xbb; 6]);
+        assert_eq!(&eth[12..14], &[0x86, 0xdd]);
+    }
+
+    #[test]
+    fn ipv6_tcp_rst_checksum_verifies_rfc8200() {
+        let gw_v6: Ipv6Addr = "fe80::8869:45ff:fe9a:5164".parse().unwrap();
+        let client_v6: Ipv6Addr = "fe80::18ed:2dcd:d4f9:84cd".parse().unwrap();
+        let rst = build_ipv6_tcp_rst_packet(gw_v6, 53, client_v6, 50000, 12345);
+        assert_eq!(rst.len(), 60);
+        assert_eq!(rst[6], 6);
+        assert_eq!(rst[53], 0x14);
+        assert_eq!(ipv6_transport_checksum(gw_v6, client_v6, 6, &rst[40..]), 0);
     }
 
 }

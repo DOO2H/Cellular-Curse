@@ -1570,3 +1570,60 @@ int32_t np_bind_udp_reuse_v4(uint32_t ipv4_be, uint16_t port, int32_t *err_out) 
     }
     return fd;
 }
+
+int32_t np_bind_udp_reuse_v6_ll(const char *ifname, uint16_t port, int32_t *err_out) {
+    if (err_out != NULL) *err_out = 0;
+    if (ifname == NULL || ifname[0] == '\0') {
+        if (err_out != NULL) *err_out = EINVAL;
+        return -1;
+    }
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || ifap == NULL) {
+        if (err_out != NULL) *err_out = errno;
+        return -1;
+    }
+    struct sockaddr_in6 found;
+    int have = 0;
+    memset(&found, 0, sizeof(found));
+    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_name == NULL || ifa->ifa_addr == NULL) continue;
+        if (strcmp(ifa->ifa_name, ifname) != 0) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET6) continue;
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ifa->ifa_addr;
+        if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
+            found = *s6;
+            have = 1;
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    if (!have) {
+        if (err_out != NULL) *err_out = EADDRNOTAVAIL;
+        return -1;
+    }
+    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        if (err_out != NULL) *err_out = errno;
+        return -1;
+    }
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    found.sin6_port = htons(port);
+    if (found.sin6_scope_id == 0) {
+        found.sin6_scope_id = if_nametoindex(ifname);
+    }
+    if (bind(fd, (struct sockaddr *)&found, sizeof(found)) < 0) {
+        if (err_out != NULL) *err_out = errno;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
