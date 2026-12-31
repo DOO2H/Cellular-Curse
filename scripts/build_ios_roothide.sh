@@ -113,8 +113,8 @@ cp "$BIN_DIR/cellular-curse-probe" "$DEB_ROOT/usr/bin/cellular-curse-probe"
 chmod 0755 "$DEB_ROOT/usr/libexec/cellular-curse-daemon" "$DEB_ROOT"/usr/bin/cellular-curse-*
 
 if [[ -f "$PKG_ROOT_SRC/etc/cellular-curse/config.toml" ]]; then
-    tr -d '\r' < "$PKG_ROOT_SRC/etc/cellular-curse/config.toml" > "$DEB_ROOT/etc/cellular-curse/config.toml"
-    chmod 0644 "$DEB_ROOT/etc/cellular-curse/config.toml"
+    tr -d '\r' < "$PKG_ROOT_SRC/etc/cellular-curse/config.toml" > "$DEB_ROOT/etc/cellular-curse/config.toml.default"
+    chmod 0644 "$DEB_ROOT/etc/cellular-curse/config.toml.default"
 fi
 
 cp -R "$APP_OUT" "$DEB_ROOT/Applications/CellularCurse.app"

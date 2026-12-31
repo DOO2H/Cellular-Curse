@@ -202,8 +202,13 @@ async fn main() {
     });
     dns::init_tls_provider();
     let config_path = parse_config_path();
+    println!("[cellular-curse] config_path={}", config_path.display());
     let cfg = CellularCurseConfig::load_or_default(&config_path);
-    let _ = cfg.save(&config_path);
+    if !config_path.exists() {
+        if let Err(e) = cfg.save(&config_path) {
+            eprintln!("[cellular-curse] initial config save failed ({}): {e}", config_path.display());
+        }
+    }
 
     let caps = darwin::probe_capabilities();
     if cfg.performance.anti_lockscreen_throttle {
@@ -2757,7 +2762,9 @@ async fn handle_api_client(
                 }
                 new_cfg.sanitize();
                 let old_cfg = ctx.config.read().await.clone();
-                let _ = new_cfg.save(&ctx.config_path);
+                if let Err(e) = new_cfg.save(&ctx.config_path) {
+                    eprintln!("[cellular-curse] POST /api/config save failed ({}): {e}", ctx.config_path.display());
+                }
                 let _ = darwin::keep_awake_set(new_cfg.performance.anti_lockscreen_throttle);
                 *ctx.config.write().await = new_cfg.clone();
 

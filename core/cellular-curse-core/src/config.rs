@@ -465,13 +465,20 @@ impl CellularCurseConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
         }
         let encoded =
             toml::to_string_pretty(self).map_err(|e| format!("toml serialize failed: {e}"))?;
         let tmp_path = path.with_extension("toml.tmp");
-        fs::write(&tmp_path, &encoded).map_err(|e| format!("write temp config failed: {e}"))?;
+        {
+            let mut f = fs::File::create(&tmp_path)
+                .map_err(|e| format!("create temp config failed: {e}"))?;
+            f.write_all(encoded.as_bytes())
+                .map_err(|e| format!("write temp config failed: {e}"))?;
+            let _ = f.sync_all();
+        }
         fs::rename(&tmp_path, path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             format!("rename config failed: {e}")
@@ -823,4 +830,48 @@ mod tests {
         }
         assert!(cfg.apply_preset("nonexistent").is_err());
     }
+
+    #[test]
+    fn all_dashboard_settings_roundtrip_save_and_reload_identically() {
+        let mut c = CellularCurseConfig::default();
+        c.proxy.client_isolation = true;
+        c.obfuscation.enabled = true;
+        c.obfuscation.profile = crate::obfuscation::ObfuscationProfile::StealthTls;
+        c.obfuscation.randomize_http_headers = true;
+        c.ttl.custom_iphone_ttl_enabled = true;
+        c.ttl.iphone_ttl = 65;
+        c.ttl.custom_clients_ttl_enabled = true;
+        c.ttl.clients_ttl = 65;
+        c.ttl.split_ttl_enabled = true;
+        c.ttl.split_ttl_first_packet = 66;
+        c.ipv6.strip_aaaa_globally = true;
+        c.dns.block_hardcoded_doh = true;
+        c.dns.dot_primary = "94.140.14.14:853".to_string();
+        c.dns.dot_sni = "dns.adguard-dns.com".to_string();
+        c.ui.allow_lan_dashboard = true;
+        c.ui.lan_password = "secret".to_string();
+
+        let tmp = std::env::temp_dir().join(format!("cc-roundtrip-{}.toml", std::process::id()));
+        c.save(&tmp).expect("save config");
+        let loaded = CellularCurseConfig::load_or_default(&tmp);
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded.proxy.client_isolation, true);
+        assert_eq!(loaded.obfuscation.enabled, true);
+        assert_eq!(loaded.obfuscation.profile, crate::obfuscation::ObfuscationProfile::StealthTls);
+        assert_eq!(loaded.obfuscation.randomize_http_headers, true);
+        assert_eq!(loaded.ttl.custom_iphone_ttl_enabled, true);
+        assert_eq!(loaded.ttl.iphone_ttl, 65);
+        assert_eq!(loaded.ttl.custom_clients_ttl_enabled, true);
+        assert_eq!(loaded.ttl.clients_ttl, 65);
+        assert_eq!(loaded.ttl.split_ttl_enabled, true);
+        assert_eq!(loaded.ttl.split_ttl_first_packet, 66);
+        assert_eq!(loaded.ipv6.strip_aaaa_globally, true);
+        assert_eq!(loaded.dns.block_hardcoded_doh, true);
+        assert_eq!(loaded.dns.dot_primary, "94.140.14.14:853");
+        assert_eq!(loaded.dns.dot_sni, "dns.adguard-dns.com");
+        assert_eq!(loaded.ui.allow_lan_dashboard, true);
+        assert_eq!(loaded.ui.lan_password, "secret");
+    }
+
 }
