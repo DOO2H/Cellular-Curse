@@ -1204,32 +1204,32 @@ private struct GameServerControlsSheet: View {
                     Button("إلغاء حظر الدولة") { send(["action": "unblock", "kind": "country", "value": flow.country_code], "تم إلغاء حظر الدولة") }
                 }
                 Section("حدود السرعة (0 = بدون حد)") {
-                    Stepper("التحميل: \(Int(dlKb)) KB/s", value: $dlKb, in: 0...100000, step: 16)
-                    Stepper("الرفع: \(Int(ulKb)) KB/s", value: $ulKb, in: 0...100000, step: 16)
+                    NumberStepperRow(title: "التحميل", unit: "KB/s", value: $dlKb, range: 0...100000, step: 16)
+                    NumberStepperRow(title: "الرفع", unit: "KB/s", value: $ulKb, range: 0...100000, step: 16)
                     Button("تطبيق الحد") {
                         send(["action": "limit", "kind": "ip", "value": flow.server_ip,
                               "download_bps": String(UInt64(dlKb) * 1024), "upload_bps": String(UInt64(ulKb) * 1024)], "تم تطبيق حد السرعة")
                     }
                     Button("إزالة الحد") { send(["action": "remove_limit", "kind": "ip", "value": flow.server_ip], "تمت إزالة الحد") }
                 }
-                Section("الرفع: التأخير والتذبذب") {
-                    Stepper("التأخير: \(Int(upDelay)) ms", value: $upDelay, in: 0...500, step: 5)
+                Section("الرفع: التأخير والجتر") {
+                    NumberStepperRow(title: "التأخير", unit: "ms", value: $upDelay, range: 0...500, step: 5)
                     Slider(value: $upDelay, in: 0...500, step: 1)
-                    Stepper("التذبذب: \(Int(upJitter)) ms", value: $upJitter, in: 0...500, step: 5)
+                    NumberStepperRow(title: "الجتر", unit: "ms", value: $upJitter, range: 0...500, step: 5)
                     Picker("النمط", selection: $upMode) {
                         Text("منتظم").tag("uniform"); Text("غاوسي").tag("gaussian"); Text("دفعات").tag("burst")
                     }.pickerStyle(.segmented)
                 }
-                Section("التحميل: التأخير والتذبذب") {
-                    Stepper("التأخير: \(Int(downDelay)) ms", value: $downDelay, in: 0...500, step: 5)
+                Section("التحميل: التأخير والجتر") {
+                    NumberStepperRow(title: "التأخير", unit: "ms", value: $downDelay, range: 0...500, step: 5)
                     Slider(value: $downDelay, in: 0...500, step: 1)
-                    Stepper("التذبذب: \(Int(downJitter)) ms", value: $downJitter, in: 0...500, step: 5)
+                    NumberStepperRow(title: "الجتر", unit: "ms", value: $downJitter, range: 0...500, step: 5)
                     Picker("النمط", selection: $downMode) {
                         Text("منتظم").tag("uniform"); Text("غاوسي").tag("gaussian"); Text("دفعات").tag("burst")
                     }.pickerStyle(.segmented)
                 }
                 Section {
-                    Button("تطبيق التأخير والتذبذب") {
+                    Button("تطبيق التأخير والجتر") {
                         send(["action": "delay", "kind": "ip", "value": flow.server_ip,
                               "up_delay_ms": String(Int(upDelay)), "up_jitter_ms": String(Int(upJitter)), "up_jitter_mode": upMode,
                               "down_delay_ms": String(Int(downDelay)), "down_jitter_ms": String(Int(downJitter)), "down_jitter_mode": downMode],
@@ -1242,8 +1242,60 @@ private struct GameServerControlsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("تم") { dismiss() } }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("إغلاق لوحة الأرقام") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                }
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+    }
+}
+
+/// A row with a typed number field plus the +/- stepper; both edit the same value.
+private struct NumberStepperRow: View {
+    let title: String
+    let unit: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private func commit() {
+        let digits = text.filter { $0.isNumber }
+        let v = min(max(Double(digits) ?? 0, range.lowerBound), range.upperBound)
+        value = v
+        text = String(Int(v))
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+            Spacer(minLength: 4)
+            TextField("0", text: $text)
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.center)
+                .font(.body.monospacedDigit())
+                .frame(width: 72)
+                .padding(.vertical, 4)
+                .background(Color.gray.opacity(0.18))
+                .cornerRadius(8)
+                .focused($focused)
+                .onSubmit { commit() }
+                .onChange(of: focused) { f in if !f { commit() } }
+                .onChange(of: text) { s in
+                    let digits = s.filter { $0.isNumber }
+                    if digits != s { text = digits }
+                    if let d = Double(digits), focused { value = min(max(d, range.lowerBound), range.upperBound) }
+                }
+            Text(unit).font(.caption).foregroundColor(.secondary)
+            Stepper("", value: $value, in: range, step: step)
+                .labelsHidden()
+                .onChange(of: value) { v in if !focused { text = String(Int(v)) } }
+        }
+        .onAppear { text = String(Int(value)) }
     }
 }
