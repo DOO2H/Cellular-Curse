@@ -7,11 +7,38 @@ if command -v jbroot >/dev/null 2>&1; then
 fi
 mkdir -p "${JBROOT}/var/log/cellular-curse" "${JBROOT}/etc/cellular-curse"
 PLIST="${JBROOT}/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
+LABEL="com.cellularcurse.daemon"
 if [ -f "$PLIST" ]; then
-    launchctl bootout system/com.cellularcurse.daemon >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
-    sleep 1
-    launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || launchctl load -w "$PLIST" >/dev/null 2>&1 || true
-    launchctl kickstart -k system/com.cellularcurse.daemon >/dev/null 2>&1 || true
+    launchctl bootout "system/${LABEL}" >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
+    # Wait until launchd finishes tearing down any previous instance (prevents Bootstrap failed: 37)
+    i=0
+    while [ "$i" -lt 15 ]; do
+        if ! launchctl print "system/${LABEL}" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.5 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    # Bootstrap with retries on transient error 37 (Operation already in progress)
+    BOOT_OK=0
+    r=0
+    while [ "$r" -lt 5 ]; do
+        if launchctl bootstrap system "$PLIST" >/dev/null 2>&1; then
+            BOOT_OK=1
+            break
+        fi
+        if launchctl print "system/${LABEL}" >/dev/null 2>&1; then
+            BOOT_OK=1
+            break
+        fi
+        sleep 1
+        r=$((r + 1))
+    done
+    if [ "$BOOT_OK" -eq 0 ]; then
+        launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+    fi
+    launchctl enable "system/${LABEL}" >/dev/null 2>&1 || true
+    launchctl kickstart -k "system/${LABEL}" >/dev/null 2>&1 || true
 fi
 if command -v uicache >/dev/null 2>&1; then
     uicache -p "${JBROOT}/Applications/CellularCurse.app" >/dev/null 2>&1 || true

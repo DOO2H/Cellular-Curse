@@ -1,8 +1,21 @@
 #!/bin/sh
 set -e
+# Restore kernel forwarding fail-open before stopping daemon during upgrade/removal
+sysctl -w net.inet.ip.forwarding=1 >/dev/null 2>&1 || true
+sysctl -w net.inet6.ip6.forwarding=1 >/dev/null 2>&1 || true
+rm -f /var/run/cellular-curse-forwarding-disabled.flag /tmp/cellular-curse-forwarding-disabled.flag >/dev/null 2>&1 || true
 PLIST="/var/jb/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
+LABEL="com.cellularcurse.daemon"
 if [ -f "$PLIST" ]; then
-    launchctl unload "$PLIST" >/dev/null 2>&1 || true
+    launchctl bootout "system/${LABEL}" >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
 fi
 killall -TERM cellular-curse-daemon >/dev/null 2>&1 || true
+i=0
+while [ "$i" -lt 10 ]; do
+    if ! launchctl print "system/${LABEL}" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5 2>/dev/null || sleep 1
+    i=$((i + 1))
+done
 exit 0
