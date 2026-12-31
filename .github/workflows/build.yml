@@ -1,4 +1,4 @@
-name: Build Cellular Curse v2.7.0-path2-beta4 iOS RootHide & Rootless (.deb)
+name: Build Cellular Curse v2.7.0-path2-beta5 iOS RootHide & Rootless (.deb)
 
 on:
   push:
@@ -38,7 +38,7 @@ jobs:
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Cellular-Curse-v2.7.0-path2-beta4-iOS-debs
+          name: Cellular-Curse-v2.7.0-path2-beta5-iOS-debs
           path: |
             dist/*.deb
             sileo-repo/

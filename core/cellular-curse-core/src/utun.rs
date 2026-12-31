@@ -419,6 +419,7 @@ struct TunnelResourceGuard {
     hotspot_if: String,
     restore_clients_v6: bool,
     routes_installed: bool,
+    v6_dns_routes: Vec<Ipv6Addr>,
     forwarding_flag_path: Option<String>,
 }
 
@@ -442,7 +443,7 @@ impl Drop for TunnelResourceGuard {
             self.bpf_fd = -1;
         }
         if self.routes_installed {
-            teardown_split_routes(&self.ifname);
+            teardown_split_routes(&self.ifname, &self.v6_dns_routes);
         }
         teardown_utun_interface(&self.ifname);
         if self.fd >= 0 {
@@ -490,8 +491,80 @@ fn configure_utun_interface(ifname: &str, cfg: &UtunConfig) -> Result<(), String
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("فشل تهيئة {ifname} عبر ifconfig: {stderr}"));
     }
+    // Best-effort ULA IPv6 address on utun so /128 carrier IPv6 DNS host routes can enter utun
+    let _ = Command::new(&ifconfig)
+        .args([ifname, "inet6", "fd00:cc:18::1", "prefixlen", "128", "alias"])
+        .output();
     Ok(())
 }
+
+/// Parses IPv6 nameserver addresses from `/etc/resolv.conf` or `scutil --dns` output,
+/// filtering out loopback (`::1`), link-local (`fe80::/10`), unspecified (`::`),
+/// and any addresses in `exclude` (such as the user's configured AdGuard/Cloudflare DoT IPv6).
+pub fn parse_ipv6_dns_servers_from_text(text: &str, exclude: &[Ipv6Addr]) -> Vec<Ipv6Addr> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let candidate = if let Some(rest) = trimmed.strip_prefix("nameserver") {
+            let r = rest.trim_start();
+            // Handle both "nameserver 2001:..." (/etc/resolv.conf) and "nameserver[0] : 2001:..." (scutil --dns)
+            if let Some(after_colon) = r.find(" : ").map(|i| &r[i + 3..]) {
+                after_colon.split_whitespace().next()
+            } else {
+                r.split_whitespace().next()
+            }
+        } else {
+            None
+        };
+        let Some(raw) = candidate else { continue };
+        let clean = raw.split('%').next().unwrap_or(raw).trim();
+        if let Ok(ip) = clean.parse::<Ipv6Addr>() {
+            let seg0 = ip.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !is_link_local
+                && !exclude.contains(&ip)
+                && !out.contains(&ip)
+            {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+fn discover_carrier_ipv6_dns_servers(dns_cfg: &crate::config::DnsConfig) -> Vec<Ipv6Addr> {
+    let mut exclude = Vec::new();
+    for addr_str in [
+        &dns_cfg.dot_primary,
+        &dns_cfg.dot_secondary,
+        &dns_cfg.upstream_primary,
+        &dns_cfg.upstream_secondary,
+    ] {
+        for sa in crate::dns::expand_dns_targets(addr_str, None) {
+            if let std::net::IpAddr::V6(v6) = sa.ip() {
+                if !exclude.contains(&v6) {
+                    exclude.push(v6);
+                }
+            }
+        }
+    }
+    let mut combined = String::new();
+    if let Ok(rc) = std::fs::read_to_string("/etc/resolv.conf") {
+        combined.push_str(&rc);
+        combined.push('\n');
+    }
+    if let Some(scutil) = find_sys_bin("scutil") {
+        if let Ok(out) = Command::new(&scutil).arg("--dns").output() {
+            if out.status.success() {
+                combined.push_str(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+    parse_ipv6_dns_servers_from_text(&combined, &exclude)
+}
+
 
 fn teardown_utun_interface(ifname: &str) {
     if let Some(ifconfig) = find_sys_bin("ifconfig") {
@@ -504,7 +577,8 @@ fn install_split_routes(
     peer_ip: &str,
     uplink_iface: &str,
     hotspot_iface: &str,
-) -> Result<bool, String> {
+    v6_dns_servers: &[Ipv6Addr],
+) -> Result<(bool, Vec<Ipv6Addr>), String> {
     if uplink_iface.is_empty() || uplink_iface == "lo0" {
         return Err("لا توجد واجهة إنترنت نشطة (Uplink) صالحة لالتقاط المسار الافتراضي بأمان".to_string());
     }
@@ -553,22 +627,49 @@ fn install_split_routes(
                 .output()
                 .map_err(|e| format!("فشل إضافة مسار بديل {cidr}: {e}"))?;
             if !out2.status.success() {
-                teardown_split_routes(ifname);
+                teardown_split_routes(ifname, &[]);
                 let err = String::from_utf8_lossy(&out2.stderr).trim().to_string();
                 return Err(format!("تعذر تثبيت مسار {cidr} على {ifname}: {err}"));
             }
         }
     }
-    Ok(true)
+
+    // Install surgical /128 IPv6 host routes ONLY for carrier IPv6 DNS servers (never ::/1),
+    // so phone IPv6 DNS enters utun -> pooled AdGuard DoT without breaking NAT64 or iOS DNS profiles!
+    let mut installed_v6 = Vec::new();
+    for &v6_dns in v6_dns_servers {
+        let s = v6_dns.to_string();
+        let _ = Command::new(&route)
+            .args(["-n", "delete", "-inet6", "-host", &s])
+            .output();
+        if let Ok(out) = Command::new(&route)
+            .args(["-n", "add", "-inet6", "-host", &s, "-interface", ifname])
+            .output()
+        {
+            if out.status.success() {
+                installed_v6.push(v6_dns);
+            }
+        }
+    }
+    Ok((true, installed_v6))
 }
 
-fn teardown_split_routes(ifname: &str) {
+fn teardown_split_routes(ifname: &str, v6_dns_routes: &[Ipv6Addr]) {
     if let Some(route) = find_sys_bin("route") {
         for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
             let _ = Command::new(&route)
                 .args(["-n", "delete", "-net", cidr, "-interface", ifname])
                 .output();
             let _ = Command::new(&route).args(["-n", "delete", "-net", cidr]).output();
+        }
+        for v6 in v6_dns_routes {
+            let s = v6.to_string();
+            let _ = Command::new(&route)
+                .args(["-n", "delete", "-inet6", "-host", &s, "-interface", ifname])
+                .output();
+            let _ = Command::new(&route)
+                .args(["-n", "delete", "-inet6", "-host", &s])
+                .output();
         }
     }
 }
@@ -592,14 +693,20 @@ pub fn start_utun_tunnel(
         return Err(e);
     }
 
-    let routes_installed = if cfg.utun.capture_default_route {
+    let v6_dns_candidates = if cfg.utun.intercept_dns && cfg.dns.enabled {
+        discover_carrier_ipv6_dns_servers(&cfg.dns)
+    } else {
+        Vec::new()
+    };
+    let (routes_installed, v6_dns_routes) = if cfg.utun.capture_default_route {
         match install_split_routes(
             &ifname,
             cfg.utun.peer_ip.trim(),
             uplink_iface,
             &cfg.proxy.hotspot_interface,
+            &v6_dns_candidates,
         ) {
-            Ok(installed) => installed,
+            Ok(pair) => pair,
             Err(e) => {
                 teardown_utun_interface(&ifname);
                 darwin::close_fd(fd);
@@ -607,7 +714,7 @@ pub fn start_utun_tunnel(
             }
         }
     } else {
-        false
+        (false, Vec::new())
     };
 
     let metrics = Arc::new(UtunMetrics::default());
@@ -708,6 +815,7 @@ pub fn start_utun_tunnel(
         -1
     };
     let flag_for_err = forwarding_flag_path.clone();
+    let v6_dns_for_err = v6_dns_routes.clone();
     let hs_if_for_err = hs_if_name.clone();
     let restore_v6_on_exit = !worker_block_clients_ipv6;
     let jh = std::thread::Builder::new()
@@ -722,6 +830,7 @@ pub fn start_utun_tunnel(
                 hotspot_if: hs_if_name,
                 restore_clients_v6: restore_v6_on_exit,
                 routes_installed,
+                v6_dns_routes,
                 forwarding_flag_path,
             };
             run_utun_loop(
@@ -769,7 +878,7 @@ pub fn start_utun_tunnel(
                 darwin::close_fd(bpf_fd);
             }
             if routes_installed {
-                teardown_split_routes(&ifname);
+                teardown_split_routes(&ifname, &v6_dns_for_err);
             }
             teardown_utun_interface(&ifname);
             darwin::close_fd(fd);
@@ -1073,6 +1182,15 @@ struct PendingDnsQueryV6 {
     socket: UdpSocket,
     client_mac: [u8; 6],
     gw_mac: [u8; 6],
+    client_ip: Ipv6Addr,
+    client_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    created_at: Instant,
+}
+
+struct PendingUtunDnsV6 {
+    socket: UdpSocket,
     client_ip: Ipv6Addr,
     client_port: u16,
     dst_ip: Ipv6Addr,
@@ -1730,6 +1848,7 @@ fn run_utun_loop(
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
     let mut pending_dns_v6: Vec<PendingDnsQueryV6> = Vec::new();
+    let mut pending_utun_dns_v6: Vec<PendingUtunDnsV6> = Vec::new();
     let mut fake_ip_pool = FakeIpPool::new();
     let mut fake_ip_warmups: Vec<PendingFakeIpWarmup> = Vec::new();
     let mut arp_table: HashMap<Ipv4Addr, [u8; 6]> = HashMap::new();
@@ -2188,6 +2307,71 @@ fn run_utun_loop(
                     let ip_pkt = &rx_buf[4..n];
 
                     if af == DARWIN_AF_INET6 || af == 10 {
+                        // Intercept IPv6 DNS (UDP/53 & TCP/53) from the iPhone when routed to utun
+                        if utun_cfg.intercept_dns && dns_enabled {
+                            if let Some((src_v6, dst_v6, next_hdr, l4)) = parse_ipv6_l4(ip_pkt) {
+                                if next_hdr == 17 && l4.len() >= 8 {
+                                    let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                                    let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                                    let udp_len = u16::from_be_bytes([l4[4], l4[5]]) as usize;
+                                    if dst_port == 53 && udp_len >= 8 && udp_len <= l4.len() {
+                                        let dns_payload = &l4[8..udp_len];
+                                        if let Some(q) = crate::dns::parse_dns_question(dns_payload) {
+                                            if (block_quic && (q.qtype == 64 || q.qtype == 65))
+                                                || (utun_cfg.drop_ipv6_in_tunnel && q.qtype == 28)
+                                            {
+                                                let empty = crate::dns::build_empty_noerror_response(dns_payload);
+                                                let resp_v6 = build_ipv6_udp_packet(
+                                                    dst_v6, dst_port, src_v6, src_port, &empty,
+                                                );
+                                                if write_utun_ipv6(fd, &resp_v6).is_ok() {
+                                                    metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                                                    metrics.packets_tx.fetch_add(1, Ordering::Relaxed);
+                                                    metrics.bytes_tx.fetch_add(resp_v6.len() as u64, Ordering::Relaxed);
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        if pending_utun_dns_v6.len() < 256 {
+                                            if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+                                                let _ = sock.set_nonblocking(true);
+                                                let target = SocketAddr::V4(SocketAddrV4::new(
+                                                    Ipv4Addr::LOCALHOST,
+                                                    dns_port,
+                                                ));
+                                                if sock.send_to(dns_payload, target).is_ok() {
+                                                    pending_utun_dns_v6.push(PendingUtunDnsV6 {
+                                                        socket: sock,
+                                                        client_ip: src_v6,
+                                                        client_port: src_port,
+                                                        dst_ip: dst_v6,
+                                                        dst_port,
+                                                        created_at: Instant::now(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                } else if next_hdr == 6 && l4.len() >= 20 {
+                                    let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                                    let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                                    let seq_num = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                                    let flags = l4[13];
+                                    if dst_port == 53 && (flags & 0x02) != 0 {
+                                        let rst_v6 = build_ipv6_tcp_rst_packet(
+                                            dst_v6,
+                                            dst_port,
+                                            src_v6,
+                                            src_port,
+                                            seq_num.wrapping_add(1),
+                                        );
+                                        let _ = write_utun_ipv6(fd, &rst_v6);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         if utun_cfg.drop_ipv6_in_tunnel {
                             metrics.ipv6_dropped.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2521,6 +2705,35 @@ fn run_utun_loop(
                 }
             }
             pending_dns_v6 = keep_dns_v6;
+        }
+        if !pending_utun_dns_v6.is_empty() {
+            let mut keep_utun_v6 = Vec::with_capacity(pending_utun_dns_v6.len());
+            for q in pending_utun_dns_v6 {
+                match q.socket.recv(&mut udp_rx_buf) {
+                    Ok(n) if n > 0 => {
+                        did_work = true;
+                        let resp_v6 = build_ipv6_udp_packet(
+                            q.dst_ip,
+                            q.dst_port,
+                            q.client_ip,
+                            q.client_port,
+                            &udp_rx_buf[..n],
+                        );
+                        if write_utun_ipv6(fd, &resp_v6).is_ok() {
+                            metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                            metrics.packets_tx.fetch_add(1, Ordering::Relaxed);
+                            metrics.bytes_tx.fetch_add(resp_v6.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if q.created_at.elapsed() < Duration::from_secs(4) {
+                            keep_utun_v6.push(q);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pending_utun_dns_v6 = keep_utun_v6;
         }
 
         // 2c. Poll background Fake-IP real-IP warmups (for Hotspot UDP flows)
@@ -3015,6 +3228,13 @@ pub fn ipv6_transport_checksum(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, next_hdr: u8,
 }
 
 /// Builds an IPv6 + UDP packet with a valid RFC 8200 mandatory UDP checksum (0x0000 -> 0xFFFF).
+fn write_utun_ipv6(fd: i32, ipv6_pkt: &[u8]) -> Result<usize, i32> {
+    let mut frame = Vec::with_capacity(4 + ipv6_pkt.len());
+    frame.extend_from_slice(&DARWIN_AF_INET6.to_be_bytes());
+    frame.extend_from_slice(ipv6_pkt);
+    darwin::utun_write(fd, &frame)
+}
+
 pub fn build_ipv6_udp_packet(
     src_ip: Ipv6Addr,
     src_port: u16,
@@ -3767,6 +3987,34 @@ mod tests {
         assert!(crate::dns::is_hardcoded_doh_domain_for_cfg("cloudflare-dns.com", &cfg));
         assert!(crate::dns::is_hardcoded_doh_domain_for_cfg("mask.icloud.com", &cfg));
         assert!(crate::dns::is_hardcoded_doh_domain_for_cfg("doh.dns.apple.com", &cfg));
+    }
+
+
+    #[test]
+    fn parses_carrier_ipv6_dns_servers_and_excludes_adguard_and_link_local() {
+        let sample = r#"
+nameserver 172.20.10.1
+nameserver 2001:16a0:2:200a::1
+nameserver fe80::1%bridge100
+nameserver ::1
+nameserver 2a10:50c0::ad1:ff
+resolver #1
+  nameserver[0] : 2001:16a0:2:200a::1
+  nameserver[1] : 2001:16a0:2:200a::2
+  nameserver[2] : 2a10:50c0::ad2:ff
+"#;
+        let exclude: Vec<Ipv6Addr> = vec![
+            "2a10:50c0::ad1:ff".parse().unwrap(),
+            "2a10:50c0::ad2:ff".parse().unwrap(),
+        ];
+        let found = parse_ipv6_dns_servers_from_text(sample, &exclude);
+        assert_eq!(
+            found,
+            vec![
+                "2001:16a0:2:200a::1".parse::<Ipv6Addr>().unwrap(),
+                "2001:16a0:2:200a::2".parse::<Ipv6Addr>().unwrap(),
+            ]
+        );
     }
 
 }
