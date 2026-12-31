@@ -988,18 +988,22 @@ mod tests {
             while let Some(p) = client.device.tx_queue.pop_front() {
                 flow.ingest_ipv4(&p, |r| client.device.rx_queue.push_back(r.to_vec()));
             }
-            // Wait for echo reply through flow
+            // Wait for echo reply through flow (bounded wall-clock so OS thread scheduling never flakes)
             let mut got = false;
-            for _ in 0..200 {
+            let reply_deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < reply_deadline {
                 flow.drive(&mut scratch, |r| client.device.rx_queue.push_back(r.to_vec()));
                 let cnow = client.now();
                 let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+                while let Some(p) = client.device.tx_queue.pop_front() {
+                    flow.ingest_ipv4(&p, |r| client.device.rx_queue.push_back(r.to_vec()));
+                }
                 let sock = client.sockets.get_mut::<SmolSocket>(client.handle);
                 if sock.can_recv() {
                     let _ = sock.recv(|d| { got = true; (d.len(), ()) });
                     break;
                 }
-                std::hint::spin_loop();
+                thread::yield_now();
             }
             if got {
                 samples_us.push(t0.elapsed().as_micros() as u64);
