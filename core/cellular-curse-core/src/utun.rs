@@ -839,6 +839,186 @@ fn decode_udp_peer_ipv4(
     }
 }
 
+
+/// Lightweight Fake-IP pool (198.19.0.1..=198.19.254.254, RFC 2544) used ONLY for
+/// HotspotBpf clients when the Path-2 userspace router is active.
+/// Replying synchronously (<0.05ms) to hotspot A queries beats iOS's built-in mDNSResponder
+/// (which otherwise races with carrier-poisoned ISP DNS / NXDOMAIN) and lets TCP flows
+/// connect via SOCKS5 ATYP=0x03 (DOMAINNAME) — the exact same DoT/DoH + Anti-DPI pipeline
+/// as the explicit HTTP proxy on :10808, with zero manual proxy configuration on clients.
+pub struct FakeIpPool {
+    next_id: u16,
+    domain_to_ip: HashMap<String, Ipv4Addr>,
+    ip_to_domain: HashMap<Ipv4Addr, String>,
+    ip_to_real: HashMap<Ipv4Addr, Ipv4Addr>,
+    real_to_fake: HashMap<Ipv4Addr, Ipv4Addr>,
+}
+
+impl FakeIpPool {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            domain_to_ip: HashMap::new(),
+            ip_to_domain: HashMap::new(),
+            ip_to_real: HashMap::new(),
+            real_to_fake: HashMap::new(),
+        }
+    }
+
+    pub fn is_fake_ip(ip: Ipv4Addr) -> bool {
+        let o = ip.octets();
+        o[0] == 198 && o[1] == 19 && !(o[2] == 0 && o[3] == 0)
+    }
+
+    pub fn should_use_fake_ip(qname: &str, bypass_domains: &[String]) -> bool {
+        let h = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty()
+            || !h.contains('.')
+            || h.ends_with(".local")
+            || h.ends_with(".arpa")
+            || h.ends_with(".lan")
+            || h == "wpad"
+        {
+            return false;
+        }
+        const ALWAYS_REAL: &[&str] = &[
+            "captive.apple.com",
+            "connectivitycheck.gstatic.com",
+            "msftconnecttest.com",
+            "time.apple.com",
+            "time.android.com",
+            "pool.ntp.org",
+        ];
+        if ALWAYS_REAL
+            .iter()
+            .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+        {
+            return false;
+        }
+        if bypass_domains.iter().any(|d| {
+            let dl = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            !dl.is_empty() && (h == dl || h.ends_with(&format!(".{dl}")))
+        }) {
+            return false;
+        }
+        true
+    }
+
+    pub fn get_or_alloc(&mut self, domain: &str) -> Ipv4Addr {
+        let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(&ip) = self.domain_to_ip.get(&norm) {
+            return ip;
+        }
+        if self.ip_to_domain.len() >= 16384 {
+            self.domain_to_ip.clear();
+            self.ip_to_domain.clear();
+            self.ip_to_real.clear();
+            self.real_to_fake.clear();
+            self.next_id = 1;
+        }
+        let id = self.next_id;
+        self.next_id = if self.next_id >= 65000 { 1 } else { self.next_id + 1 };
+        let hi = ((id >> 8) & 0xff) as u8;
+        let lo = (id & 0xff) as u8;
+        let ip = Ipv4Addr::new(198, 19, hi, if hi == 0 && lo == 0 { 1 } else { lo });
+        if let Some(old_dom) = self.ip_to_domain.insert(ip, norm.clone()) {
+            self.domain_to_ip.remove(&old_dom);
+        }
+        self.domain_to_ip.insert(norm, ip);
+        ip
+    }
+
+    pub fn lookup_domain(&self, ip: Ipv4Addr) -> Option<&str> {
+        self.ip_to_domain.get(&ip).map(|s| s.as_str())
+    }
+
+    pub fn record_real_ip(&mut self, fake_ip: Ipv4Addr, real_ip: Ipv4Addr) {
+        if !real_ip.is_unspecified() && !real_ip.is_loopback() {
+            self.ip_to_real.insert(fake_ip, real_ip);
+            self.real_to_fake.insert(real_ip, fake_ip);
+        }
+    }
+
+    pub fn lookup_real_ip(&self, fake_ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        self.ip_to_real.get(&fake_ip).copied()
+    }
+
+    pub fn lookup_fake_for_real(&self, real_ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        self.real_to_fake.get(&real_ip).copied()
+    }
+}
+
+/// Extract the first IPv4 A record answer from a raw DNS response packet (for background UDP real-IP caching).
+pub fn extract_first_dns_a_record(resp: &[u8]) -> Option<Ipv4Addr> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    if ancount == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    // Skip questions
+    for _ in 0..qdcount {
+        while pos < resp.len() {
+            let len = resp[pos];
+            if len == 0 {
+                pos += 1;
+                break;
+            }
+            if (len & 0xc0) == 0xc0 {
+                pos += 2;
+                break;
+            }
+            pos += 1 + (len as usize);
+        }
+        pos += 4; // QTYPE + QCLASS
+        if pos > resp.len() {
+            return None;
+        }
+    }
+    // Scan answers for TYPE A (1), CLASS IN (1), RDLENGTH 4
+    for _ in 0..ancount {
+        if pos >= resp.len() {
+            break;
+        }
+        while pos < resp.len() {
+            let len = resp[pos];
+            if len == 0 {
+                pos += 1;
+                break;
+            }
+            if (len & 0xc0) == 0xc0 {
+                pos += 2;
+                break;
+            }
+            pos += 1 + (len as usize);
+        }
+        if pos + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+        let rclass = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > resp.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            return Some(Ipv4Addr::new(resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3]));
+        }
+        pos += rdlen;
+    }
+    None
+}
+
+struct PendingFakeIpWarmup {
+    socket: UdpSocket,
+    fake_ip: Ipv4Addr,
+    created_at: Instant,
+}
+
 struct PendingDnsQuery {
     socket: UdpSocket,
     origin: PacketOrigin,
@@ -874,6 +1054,7 @@ struct TcpProxySession {
     client_port: u16,
     remote_ip: Ipv4Addr,
     remote_port: u16,
+    remote_domain: Option<String>,
     local_seq: u32,
     client_ack: u32,
     hs_buf: Vec<u8>,
@@ -895,6 +1076,7 @@ impl TcpProxySession {
         origin: PacketOrigin,
         use_socks5: bool,
         key: FlowKey,
+        remote_domain: Option<String>,
         client_isn: u32,
         seed: u32,
     ) -> Self {
@@ -911,6 +1093,7 @@ impl TcpProxySession {
             client_port: key.client_port,
             remote_ip: key.remote_ip,
             remote_port: key.remote_port,
+            remote_domain,
             local_seq: seed,
             client_ack: client_isn.wrapping_add(1),
             hs_buf: Vec::with_capacity(16),
@@ -978,12 +1161,34 @@ fn open_tcp_bridge_stream(
     Some((sock, false))
 }
 
-fn send_socks5_connect(sess: &mut TcpProxySession) -> bool {
-    let oct = sess.remote_ip.octets();
-    let port_b = sess.remote_port.to_be_bytes();
-    let req = [
+pub fn build_socks5_connect_req(
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    remote_domain: Option<&str>,
+) -> Vec<u8> {
+    let port_b = remote_port.to_be_bytes();
+    if let Some(dom) = remote_domain {
+        let bytes = dom.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= 255 {
+            let mut req = Vec::with_capacity(7 + bytes.len());
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, bytes.len() as u8]);
+            req.extend_from_slice(bytes);
+            req.extend_from_slice(&port_b);
+            return req;
+        }
+    }
+    let oct = remote_ip.octets();
+    vec![
         0x05, 0x01, 0x00, 0x01, oct[0], oct[1], oct[2], oct[3], port_b[0], port_b[1],
-    ];
+    ]
+}
+
+fn send_socks5_connect(sess: &mut TcpProxySession) -> bool {
+    let req = build_socks5_connect_req(
+        sess.remote_ip,
+        sess.remote_port,
+        sess.remote_domain.as_deref(),
+    );
     sess.stream.write_all(&req).is_ok()
 }
 
@@ -1035,6 +1240,9 @@ fn handle_ipv4_packet(
     tcp_sessions: &mut HashMap<FlowKey, TcpProxySession>,
     udp_sessions: &mut HashMap<ClientUdpKey, UdpNatSession>,
     pending_dns: &mut Vec<PendingDnsQuery>,
+    fake_ip_pool: &mut FakeIpPool,
+    fake_ip_warmups: &mut Vec<PendingFakeIpWarmup>,
+    bypass_domains: &[String],
     seq_seed: &mut u32,
     metrics: &UtunMetrics,
 ) {
@@ -1125,10 +1333,25 @@ fn handle_ipv4_packet(
             }
 
             *seq_seed = seq_seed.wrapping_add(0x0101_0007);
+            let remote_domain = if matches!(origin, PacketOrigin::HotspotBpf { .. })
+                && FakeIpPool::is_fake_ip(dst_ip)
+            {
+                fake_ip_pool.lookup_domain(dst_ip).map(|s| s.to_string())
+            } else {
+                None
+            };
             if let Some((stream, use_socks5)) =
                 open_tcp_bridge_stream(socks5_port, dst_ip, dst_port, uplink_iface)
             {
-                let mut sess = TcpProxySession::new(stream, origin, use_socks5, key, seq_num, *seq_seed);
+                let mut sess = TcpProxySession::new(
+                    stream,
+                    origin,
+                    use_socks5,
+                    key,
+                    remote_domain,
+                    seq_num,
+                    *seq_seed,
+                );
                 let syn_ack = build_ipv4_tcp_packet_with_mss(
                     dst_ip,
                     dst_port,
@@ -1271,6 +1494,32 @@ fn handle_ipv4_packet(
                         }
                         return;
                     }
+                    if hotspot_router_active
+                        && q.qtype == 1
+                        && FakeIpPool::should_use_fake_ip(&q.qname, bypass_domains)
+                    {
+                        let fake_ip = fake_ip_pool.get_or_alloc(&q.qname);
+                        if let Some(dns_reply) = crate::dns::build_a_record_response_ttl(payload, fake_ip, 30) {
+                            let resp_ip = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &dns_reply);
+                            if send_reply_ipv4(origin, utun_fd, bpf_fd, &resp_ip, metrics) {
+                                metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if fake_ip_pool.lookup_real_ip(fake_ip).is_none() && fake_ip_warmups.len() < 128 {
+                                if let Ok(wsock) = UdpSocket::bind("127.0.0.1:0") {
+                                    let _ = wsock.set_nonblocking(true);
+                                    let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, dns_port));
+                                    if wsock.send_to(payload, target).is_ok() {
+                                        fake_ip_warmups.push(PendingFakeIpWarmup {
+                                            socket: wsock,
+                                            fake_ip,
+                                            created_at: Instant::now(),
+                                        });
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
                 }
             }
             if pending_dns.len() < 256 {
@@ -1337,16 +1586,26 @@ fn handle_ipv4_packet(
             if let Some(sess) = udp_sessions.get_mut(&key) {
                 sess.last_active = Instant::now();
                 sess.origin = origin;
-                sess.allow_remote_ip(dst_ip);
+                let real_dst = if matches!(origin, PacketOrigin::HotspotBpf { .. })
+                    && FakeIpPool::is_fake_ip(dst_ip)
+                {
+                    match fake_ip_pool.lookup_real_ip(dst_ip) {
+                        Some(rip) => rip,
+                        None => return,
+                    }
+                } else {
+                    dst_ip
+                };
+                sess.allow_remote_ip(real_dst);
                 let target = if let Some(prefix) = sess.nat64_prefix {
                     SocketAddr::V6(SocketAddrV6::new(
-                        darwin::synthesize_nat64_v6(dst_ip, prefix),
+                        darwin::synthesize_nat64_v6(real_dst, prefix),
                         dst_port,
                         0,
                         0,
                     ))
                 } else {
-                    SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port))
+                    SocketAddr::V4(SocketAddrV4::new(real_dst, dst_port))
                 };
                 let _ = sess.socket.send_to(payload, target);
             }
@@ -1392,6 +1651,8 @@ fn run_utun_loop(
     let mut udp_sessions: HashMap<ClientUdpKey, UdpNatSession> = HashMap::new();
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
+    let mut fake_ip_pool = FakeIpPool::new();
+    let mut fake_ip_warmups: Vec<PendingFakeIpWarmup> = Vec::new();
     let mut arp_table: HashMap<Ipv4Addr, [u8; 6]> = HashMap::new();
     let mut last_gc = Instant::now();
     let mut last_fwd_check = Instant::now();
@@ -1503,6 +1764,48 @@ fn run_utun_loop(
                                                                 }
                                                                 continue;
                                                             }
+                                                            // When Path-2 router is active, reply synchronously (<0.05ms)
+                                                            // with a Fake-IP (198.19.x.y) for A queries — beating iOS's
+                                                            // built-in mDNSResponder so ISP DNS poisoning/NXDOMAIN never wins,
+                                                            // and steering TCP flows into SOCKS5 ATYP=0x03 (same DoT/DoH +
+                                                            // Anti-DPI pipeline as HTTP proxy :10808, with zero manual proxy).
+                                                            if hotspot_router_active
+                                                                && q.qtype == 1
+                                                                && FakeIpPool::should_use_fake_ip(&q.qname, bypass_domains)
+                                                            {
+                                                                let fake_ip = fake_ip_pool.get_or_alloc(&q.qname);
+                                                                if let Some(dns_reply) =
+                                                                    crate::dns::build_a_record_response_ttl(payload, fake_ip, 30)
+                                                                {
+                                                                    let resp_ip = build_ipv4_udp_packet(
+                                                                        dst_ip, dst_port, src_ip, src_port, &dns_reply,
+                                                                    );
+                                                                    if send_reply_ipv4(origin, fd, bpf_fd, &resp_ip, metrics) {
+                                                                        metrics
+                                                                            .dns_intercepted
+                                                                            .fetch_add(1, Ordering::Relaxed);
+                                                                    }
+                                                                    if fake_ip_pool.lookup_real_ip(fake_ip).is_none()
+                                                                        && fake_ip_warmups.len() < 128
+                                                                    {
+                                                                        if let Ok(wsock) = UdpSocket::bind("127.0.0.1:0") {
+                                                                            let _ = wsock.set_nonblocking(true);
+                                                                            let target = SocketAddr::V4(SocketAddrV4::new(
+                                                                                Ipv4Addr::LOCALHOST,
+                                                                                dns_port,
+                                                                            ));
+                                                                            if wsock.send_to(payload, target).is_ok() {
+                                                                                fake_ip_warmups.push(PendingFakeIpWarmup {
+                                                                                    socket: wsock,
+                                                                                    fake_ip,
+                                                                                    created_at: Instant::now(),
+                                                                                });
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    continue;
+                                                                }
+                                                            }
                                                         }
                                                         // Only use legacy SNI DNS spoofing when Path-2 router is NOT active
                                                         if !hotspot_router_active
@@ -1605,6 +1908,9 @@ fn run_utun_loop(
                                                     &mut tcp_sessions,
                                                     &mut udp_sessions,
                                                     &mut pending_dns,
+                                                    &mut fake_ip_pool,
+                                                    &mut fake_ip_warmups,
+                                                    bypass_domains,
                                                     &mut seq_seed,
                                                     metrics,
                                                 );
@@ -1664,6 +1970,9 @@ fn run_utun_loop(
                             &mut tcp_sessions,
                             &mut udp_sessions,
                             &mut pending_dns,
+                            &mut fake_ip_pool,
+                            &mut fake_ip_warmups,
+                            bypass_domains,
                             &mut seq_seed,
                             metrics,
                         );
@@ -1939,6 +2248,31 @@ fn run_utun_loop(
             pending_dns = keep_dns;
         }
 
+        // 2c. Poll background Fake-IP real-IP warmups (for Hotspot UDP flows)
+        if !fake_ip_warmups.is_empty() {
+            let mut keep_warmups = Vec::with_capacity(fake_ip_warmups.len());
+            for w in fake_ip_warmups {
+                match w.socket.recv_from(&mut udp_rx_buf) {
+                    Ok((n, _)) if n > 12 => {
+                        did_work = true;
+                        if let Some(real_ip) = extract_first_dns_a_record(&udp_rx_buf[..n]) {
+                            fake_ip_pool.record_real_ip(w.fake_ip, real_ip);
+                        }
+                    }
+                    Err(ref e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::Interrupted =>
+                    {
+                        if w.created_at.elapsed() < Duration::from_millis(1500) {
+                            keep_warmups.push(w);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fake_ip_warmups = keep_warmups;
+        }
+
         // 3. Poll active UDP NAT sockets for return traffic (shared by Utun + HotspotBpf)
         for sess in udp_sessions.values_mut() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1951,8 +2285,13 @@ fn run_utun_loop(
                                 if sess.allows_remote_ip(remote_ip) {
                                     did_work = true;
                                     sess.last_active = Instant::now();
+                                    let reply_src_ip = if matches!(sess.origin, PacketOrigin::HotspotBpf { .. }) {
+                                        fake_ip_pool.lookup_fake_for_real(remote_ip).unwrap_or(remote_ip)
+                                    } else {
+                                        remote_ip
+                                    };
                                     let resp_ip = build_ipv4_udp_packet(
-                                        remote_ip,
+                                        reply_src_ip,
                                         remote_port,
                                         sess.client_ip,
                                         sess.client_port,
@@ -2518,7 +2857,7 @@ mod tests {
             remote_ip: Ipv4Addr::new(1, 1, 1, 1),
             remote_port: 443,
         };
-        let mut sess = TcpProxySession::new(stream, PacketOrigin::Utun, false, key, 100, 200);
+        let mut sess = TcpProxySession::new(stream, PacketOrigin::Utun, false, key, None, 100, 200);
         assert_eq!(calc_tcp_window(&sess), 65535);
         sess.to_upstream = vec![0u8; 260_000];
         assert_eq!(calc_tcp_window(&sess), 2144);
@@ -2777,6 +3116,49 @@ mod tests {
         let parsed = parse_bpf_frames(&bpf_buf);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0], BpfFrame::Ipv6 { src_mac: client_mac });
+    }
+
+
+    #[test]
+    fn fake_ip_pool_allocates_reuses_and_resolves_domain_and_real_ip() {
+        let mut pool = FakeIpPool::new();
+        let ip1 = pool.get_or_alloc("PornHub.com.");
+        let ip2 = pool.get_or_alloc("pornhub.com");
+        assert_eq!(ip1, ip2);
+        assert!(FakeIpPool::is_fake_ip(ip1));
+        assert_eq!(pool.lookup_domain(ip1), Some("pornhub.com"));
+
+        let real = Ipv4Addr::new(66, 254, 114, 41);
+        pool.record_real_ip(ip1, real);
+        assert_eq!(pool.lookup_real_ip(ip1), Some(real));
+        assert_eq!(pool.lookup_fake_for_real(real), Some(ip1));
+    }
+
+    #[test]
+    fn fake_ip_skips_local_and_bypass_domains() {
+        let bypass = vec!["push.apple.com".to_string()];
+        assert!(FakeIpPool::should_use_fake_ip("pornhub.com", &bypass));
+        assert!(FakeIpPool::should_use_fake_ip("www.pornhub.com", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("captive.apple.com", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("push.apple.com", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("printer.local", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("wpad", &bypass));
+    }
+
+    #[test]
+    fn socks5_connect_uses_atyp_domain_when_domain_present() {
+        let req_dom = build_socks5_connect_req(
+            Ipv4Addr::new(198, 19, 0, 1),
+            443,
+            Some("pornhub.com"),
+        );
+        assert_eq!(&req_dom[..5], &[0x05, 0x01, 0x00, 0x03, 11]);
+        assert_eq!(&req_dom[5..16], b"pornhub.com");
+        assert_eq!(&req_dom[16..18], &443u16.to_be_bytes());
+
+        // Phone / raw IPv4 path stays ATYP=0x01 (unchanged)
+        let req_ip = build_socks5_connect_req(Ipv4Addr::new(1, 1, 1, 1), 443, None);
+        assert_eq!(req_ip, vec![0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xbb]);
     }
 
 }
