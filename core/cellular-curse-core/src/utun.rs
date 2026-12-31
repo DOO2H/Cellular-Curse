@@ -5321,9 +5321,17 @@ pub mod linux_e2e {
                         emit_with_impairment(origin, tun_fd, tap_fd, &resp, tx_counter, delayed, controls);
                         return;
                     }
+                    // Strip HTTPS(65)/SVCB(64) when QUIC blocked, and AAAA(28) for clients or drop_ipv6_in_tunnel
+                    if q.qtype == 64 || q.qtype == 65 || q.qtype == 28 {
+                        let empty = crate::dns::build_empty_noerror_response(dns_payload);
+                        let resp = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &empty);
+                        emit_with_impairment(origin, tun_fd, tap_fd, &resp, tx_counter, delayed, controls);
+                        return;
+                    }
+                    let bypass = ["bypass-test.example".to_string()];
                     if matches!(origin, PacketOrigin::HotspotBpf { .. })
                         && q.qtype == 1
-                        && FakeIpPool::should_use_fake_ip(&q.qname, &[])
+                        && FakeIpPool::should_use_fake_ip(&q.qname, &bypass)
                     {
                         let fake_ip = fake_ip_pool.get_or_alloc(&q.qname);
                         if let Some(reply) = crate::dns::build_a_record_response_ttl(dns_payload, fake_ip, 30) {
@@ -5346,6 +5354,28 @@ pub mod linux_e2e {
                             dst_port,
                             created_at: Instant::now(),
                         });
+                    }
+                }
+                return;
+            }
+            // Block QUIC (UDP/443) with instant ICMP Port Unreachable
+            if dst_port == 443 {
+                if let Some(icmp) = build_icmp_port_unreachable(src_ip, dst_ip, ip_pkt) {
+                    emit_with_impairment(origin, tun_fd, tap_fd, &icmp, tx_counter, delayed, controls);
+                }
+                return;
+            }
+            // Gaming UDP fast path (NAT relay)
+            if udp_len >= 8 && udp_len <= l4.len() {
+                if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                    let target = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
+                    if sock.send_to(&l4[8..udp_len], target).is_ok() {
+                        let mut rbuf = [0u8; 2048];
+                        if let Ok((rn, _)) = sock.recv_from(&mut rbuf) {
+                            let resp = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &rbuf[..rn]);
+                            emit_with_impairment(origin, tun_fd, tap_fd, &resp, tx_counter, delayed, controls);
+                        }
                     }
                 }
             }
