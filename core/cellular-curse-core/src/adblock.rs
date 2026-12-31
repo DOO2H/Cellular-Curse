@@ -1173,15 +1173,11 @@ async fn fetch_list_https(
                                 tokio::net::TcpStream::from_std(std_s).ok()
                             })
                     }
-                    std::net::IpAddr::V6(v6) => {
-                        crate::darwin::tcp_connect_bound_v6(*v6, port, &uplink, 5000)
+                    std::net::IpAddr::V6(_) => {
+                        tokio::time::timeout(Duration::from_secs(6), tokio::net::TcpStream::connect(sa))
+                            .await
                             .ok()
-                            .and_then(|fd| {
-                                use std::os::unix::io::FromRawFd;
-                                let std_s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-                                let _ = std_s.set_nonblocking(true);
-                                tokio::net::TcpStream::from_std(std_s).ok()
-                            })
+                            .and_then(Result::ok)
                     }
                 }
             } else {
