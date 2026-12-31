@@ -498,24 +498,52 @@ impl CellularCurseConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        use std::io::Write;
+        use std::io::{Seek, SeekFrom, Write};
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+            let _ = fs::create_dir_all(parent);
         }
         let encoded =
             toml::to_string_pretty(self).map_err(|e| format!("toml serialize failed: {e}"))?;
-        let tmp_path = path.with_extension("toml.tmp");
-        {
+        let bytes = encoded.as_bytes();
+
+        // 1. Preferred path: atomic temp file + fsync + rename
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("config.toml"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        let atomic_res: Result<(), String> = (|| {
             let mut f = fs::File::create(&tmp_path)
                 .map_err(|e| format!("create temp config failed: {e}"))?;
-            f.write_all(encoded.as_bytes())
+            f.write_all(bytes)
                 .map_err(|e| format!("write temp config failed: {e}"))?;
-            let _ = f.sync_all();
+            f.sync_all()
+                .map_err(|e| format!("sync temp config failed: {e}"))?;
+            fs::rename(&tmp_path, path).map_err(|e| format!("rename config failed: {e}"))
+        })();
+        if atomic_res.is_ok() {
+            return Ok(());
         }
-        fs::rename(&tmp_path, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("rename config failed: {e}")
-        })
+        let _ = fs::remove_file(&tmp_path);
+        let atomic_err = atomic_res.unwrap_err();
+
+        // 2. Fallback path (e.g., Dopamine RootHide EPERM on creating new files in .jbroot/etc):
+        //    Open existing file without pre-truncating, write full payload, trim with set_len, fsync.
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("{atomic_err}; in-place open failed: {e}"))?;
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("{atomic_err}; in-place seek failed: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("{atomic_err}; in-place write failed: {e}"))?;
+        f.set_len(bytes.len() as u64)
+            .map_err(|e| format!("{atomic_err}; in-place set_len failed: {e}"))?;
+        let _ = f.sync_all();
+        Ok(())
     }
 
     /// True if iPhone IPv6 should actually be blocked right now, taking `nat64_safety_guard`
@@ -1007,5 +1035,35 @@ hotspot_router_enabled = true
             assert!(loaded.utun.utun_smoltcp_enabled, "preset {preset} must not clobber utun_smoltcp_enabled");
         }
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_falls_back_to_inplace_when_temp_creation_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cc-save-fb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("config.toml");
+
+        let mut c1 = CellularCurseConfig::default();
+        c1.utun.hotspot_smoltcp_enabled = true;
+        c1.save(&cfg_file).expect("initial save");
+
+        // Make parent dir read+exec only (0555) while config.toml remains writable (0644)
+        // — blocks temp-file creation in dir, forcing in-place write+set_len+fsync fallback.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut c2 = CellularCurseConfig::default();
+        c2.utun.hotspot_smoltcp_enabled = false;
+        c2.utun.utun_smoltcp_enabled = true;
+        let res = c2.save(&cfg_file);
+        // Restore perms before assertions so cleanup always succeeds
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        res.expect("in-place fallback save must succeed");
+
+        let loaded = CellularCurseConfig::load_or_default(&cfg_file);
+        assert!(!loaded.utun.hotspot_smoltcp_enabled);
+        assert!(loaded.utun.utun_smoltcp_enabled);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

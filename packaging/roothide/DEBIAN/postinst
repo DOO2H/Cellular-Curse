@@ -6,10 +6,13 @@ if command -v jbroot >/dev/null 2>&1; then
     JBROOT="${JBROOT%/}"
 fi
 mkdir -p "${JBROOT}/var/log/cellular-curse" "${JBROOT}/etc/cellular-curse"
+rm -f "${JBROOT}/etc/cellular-curse/config.toml.tmp" "${JBROOT}/etc/cellular-curse"/config.toml.tmp.* 2>/dev/null || true
 if [ ! -f "${JBROOT}/etc/cellular-curse/config.toml" ] && [ -f "${JBROOT}/etc/cellular-curse/config.toml.default" ]; then
     cp "${JBROOT}/etc/cellular-curse/config.toml.default" "${JBROOT}/etc/cellular-curse/config.toml"
-    chmod 0644 "${JBROOT}/etc/cellular-curse/config.toml"
 fi
+chown -R root:wheel "${JBROOT}/etc/cellular-curse" "${JBROOT}/var/log/cellular-curse" 2>/dev/null || true
+chmod 0755 "${JBROOT}/etc/cellular-curse" "${JBROOT}/var/log/cellular-curse" 2>/dev/null || true
+[ -f "${JBROOT}/etc/cellular-curse/config.toml" ] && chmod 0644 "${JBROOT}/etc/cellular-curse/config.toml" 2>/dev/null || true
 PLIST="${JBROOT}/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
 LABEL="com.cellularcurse.daemon"
 if [ -f "$PLIST" ]; then

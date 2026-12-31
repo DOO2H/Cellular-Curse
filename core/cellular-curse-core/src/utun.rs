@@ -1,7 +1,7 @@
 use crate::config::{detect_jbroot, CellularCurseConfig, UtunConfig};
 use crate::darwin;
 use crate::state::UtunStatus;
-use crate::tcp_stack::{adaptive_tcp_buf_sizes, SmolTcpFlow};
+use crate::tcp_stack::{adaptive_tcp_buf_sizes, SmolTcpFlow, SmolTcpHealthGuard};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
@@ -1496,6 +1496,7 @@ fn handle_ipv4_packet(
     clients_ttl: Option<u8>,
     tcp_sessions: &mut HashMap<FlowKey, TcpProxySession>,
     smol_sessions: &mut HashMap<FlowKey, SmolTcpFlow<PacketOrigin>>,
+    smol_health: &mut SmolTcpHealthGuard,
     udp_sessions: &mut HashMap<ClientUdpKey, UdpNatSession>,
     pending_dns: &mut Vec<PendingDnsQuery>,
     fake_ip_pool: &mut FakeIpPool,
@@ -1557,7 +1558,7 @@ fn handle_ipv4_packet(
                 removed = true;
             }
             if let Some(mut s) = smol_sessions.remove(&key) {
-                s.ingest_ipv4(ip_pkt, |_| {});
+                s.ingest_ipv4(&ip_pkt[..total_ip_len], |_| {});
                 removed = true;
             }
             if removed {
@@ -1570,7 +1571,7 @@ fn handle_ipv4_packet(
         // Fast-path: existing smoltcp session handles SYN retransmits, ACKs, data, and FINs via full RFC TCP
         if let Some(smol_sess) = smol_sessions.get_mut(&key) {
             let sess_origin = smol_sess.origin;
-            smol_sess.ingest_ipv4(ip_pkt, |reply_ip| {
+            smol_sess.ingest_ipv4(&ip_pkt[..total_ip_len], |reply_ip| {
                 let _ = send_reply_ipv4(sess_origin, utun_fd, bpf_fd, reply_ip, metrics);
             });
             return;
@@ -1657,8 +1658,8 @@ fn handle_ipv4_packet(
                 return;
             }
             let use_smoltcp = match origin {
-                PacketOrigin::HotspotBpf { .. } => utun_cfg.hotspot_smoltcp_enabled,
-                PacketOrigin::Utun => utun_cfg.utun_smoltcp_enabled,
+                PacketOrigin::HotspotBpf { .. } => utun_cfg.hotspot_smoltcp_enabled && !smol_health.fallback_active,
+                PacketOrigin::Utun => utun_cfg.utun_smoltcp_enabled && !smol_health.fallback_active,
             };
             if let Some((stream, use_socks5)) =
                 open_tcp_bridge_stream(socks5_port, dst_ip, dst_port, uplink_iface)
@@ -1684,9 +1685,12 @@ fn handle_ipv4_packet(
                         rx_buf,
                         (*seq_seed as u64) ^ ((src_port as u64) << 32) ^ (dst_port as u64),
                     ) {
-                        smol_sess.ingest_ipv4(ip_pkt, |reply_ip| {
+                        smol_sess.ingest_ipv4(&ip_pkt[..total_ip_len], |reply_ip| {
                             let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, reply_ip, metrics);
                         });
+                        if matches!(origin, PacketOrigin::HotspotBpf { .. }) {
+                            smol_health.record_syn();
+                        }
                         smol_sessions.insert(key, smol_sess);
                         metrics.tcp_sessions.store(tcp_sessions.len() + smol_sessions.len(), Ordering::Relaxed);
                         metrics.smoltcp_sessions.store(smol_sessions.len(), Ordering::Relaxed);
@@ -2061,6 +2065,7 @@ fn run_utun_loop(
     let mut udp_sessions: HashMap<ClientUdpKey, UdpNatSession> = HashMap::new();
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut smol_sessions: HashMap<FlowKey, SmolTcpFlow<PacketOrigin>> = HashMap::new();
+    let mut smol_health = SmolTcpHealthGuard::new();
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
     let mut pending_dns_v6: Vec<PendingDnsQueryV6> = Vec::new();
     let mut pending_utun_dns_v6: Vec<PendingUtunDnsV6> = Vec::new();
@@ -2641,6 +2646,7 @@ fn run_utun_loop(
                                                     clients_ttl,
                                                     &mut tcp_sessions,
                                                     &mut smol_sessions,
+                                                    &mut smol_health,
                                                     &mut udp_sessions,
                                                     &mut pending_dns,
                                                     &mut fake_ip_pool,
@@ -2802,6 +2808,7 @@ fn run_utun_loop(
                             clients_ttl,
                             &mut tcp_sessions,
                             &mut smol_sessions,
+                            &mut smol_health,
                             &mut udp_sessions,
                             &mut pending_dns,
                             &mut fake_ip_pool,
@@ -3063,8 +3070,11 @@ fn run_utun_loop(
                     if outcome.did_work {
                         did_work = true;
                     }
+                    if outcome.just_established && matches!(sess_origin, PacketOrigin::HotspotBpf { .. }) {
+                        smol_health.record_established();
+                    }
                     if outcome.dead {
-                        dead_smol_keys.push((key, false));
+                        dead_smol_keys.push((key, outcome.send_rst));
                     } else if let Some(ms) = outcome.next_poll_ms {
                         earliest_smol_poll_ms = Some(match earliest_smol_poll_ms {
                             Some(cur) => cur.min(ms),
@@ -3091,6 +3101,11 @@ fn run_utun_loop(
                 metrics.tcp_sessions.store(tcp_sessions.len() + smol_sessions.len(), Ordering::Relaxed);
                 metrics.smoltcp_sessions.store(smol_sessions.len(), Ordering::Relaxed);
             }
+        }
+        if smol_health.check_trip() {
+            eprintln!(
+                "[cellular-curse] تحذير: فشل محرك TCP الذكي (smoltcp) في إتمام اتصالات الهوتسبوت — تم التبديل التلقائي الآمن للجسر التقليدي دون تعديل إعداداتك المحفوظة."
+            );
         }
 
         // 2b. Poll unified non-blocking DNS queries (Utun + HotspotBpf)
@@ -4657,4 +4672,147 @@ resolver #1
         assert_eq!(&socks_req[5..16], b"pornhub.com");
     }
 
+
+    #[test]
+    fn bridge100_raw_ethernet_ios_syn_through_handle_ipv4_packet() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let socks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        let socks_srv = thread::spawn(move || {
+            let (mut c, _) = socks_listener.accept().unwrap();
+            let mut hdr = [0u8; 2];
+            c.read_exact(&mut hdr).unwrap();
+            let mut methods = vec![0u8; hdr[1] as usize];
+            c.read_exact(&mut methods).unwrap();
+            assert!(methods.contains(&0x80));
+            c.write_all(&[0x05, 0x80]).unwrap();
+            let mut tag = [0u8; 6];
+            c.read_exact(&mut tag).unwrap();
+            assert_eq!(Ipv4Addr::new(tag[0], tag[1], tag[2], tag[3]), Ipv4Addr::new(172, 20, 10, 7));
+            assert_eq!(u16::from_be_bytes([tag[4], tag[5]]), 51234);
+            c.write_all(&[0x01, 0x00]).unwrap();
+            let mut req = [0u8; 4];
+            c.read_exact(&mut req).unwrap();
+            assert_eq!(req, [0x05, 0x01, 0x00, 0x03]);
+            let mut dlen = [0u8; 1];
+            c.read_exact(&mut dlen).unwrap();
+            let mut dom = vec![0u8; dlen[0] as usize];
+            c.read_exact(&mut dom).unwrap();
+            assert_eq!(String::from_utf8(dom).unwrap(), "cdn.playstation.net");
+            let mut port_b = [0u8; 2];
+            c.read_exact(&mut port_b).unwrap();
+            assert_eq!(u16::from_be_bytes(port_b), 443);
+            c.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+
+        let ipad_ip = Ipv4Addr::new(172, 20, 10, 7);
+        let mut fake_pool = FakeIpPool::new();
+        let fake_ip = fake_pool.get_or_alloc("cdn.playstation.net");
+        let ios_opts: [u8; 24] = [
+            2, 4, 0x05, 0xb4, // MSS = 1460
+            1, // NOP
+            3, 3, 6, // WScale = 6
+            1, 1, // NOP, NOP
+            8, 10, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, // Timestamps
+            4, 2, // SACK-Permitted
+            0, 0, // EOL
+        ];
+        let total_len: u16 = 20 + 20 + 24;
+        let mut ip_pkt = vec![0u8; total_len as usize];
+        ip_pkt[0] = 0x45;
+        ip_pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        ip_pkt[6] = 0x40;
+        ip_pkt[8] = 64;
+        ip_pkt[9] = IP_PROTO_TCP;
+        ip_pkt[12..16].copy_from_slice(&ipad_ip.octets());
+        ip_pkt[16..20].copy_from_slice(&fake_ip.octets());
+        ip_pkt[20..22].copy_from_slice(&51234u16.to_be_bytes());
+        ip_pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        ip_pkt[24..28].copy_from_slice(&0x11223344u32.to_be_bytes());
+        ip_pkt[32] = ((20 + 24) / 4) << 4;
+        ip_pkt[33] = TCP_FLAG_SYN;
+        ip_pkt[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        ip_pkt[40..64].copy_from_slice(&ios_opts);
+
+        let client_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x07];
+        let gw_mac = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+        let eth = build_eth_ipv4_frame(gw_mac, client_mac, &ip_pkt);
+        let mut bpf_record = vec![0u8; 18 + eth.len()];
+        let caplen = eth.len() as u32;
+        bpf_record[8..12].copy_from_slice(&caplen.to_ne_bytes());
+        bpf_record[16..18].copy_from_slice(&18u16.to_ne_bytes());
+        bpf_record[18..].copy_from_slice(&eth);
+
+        let frames = parse_bpf_frames(&bpf_record);
+        assert_eq!(frames.len(), 1);
+        let parsed_ip = match frames[0] {
+            BpfFrame::Ipv4 { dst_mac, src_mac, ip_pkt } => {
+                assert_eq!(dst_mac, gw_mac);
+                assert_eq!(src_mac, client_mac);
+                ip_pkt
+            }
+            _ => panic!("expected BpfFrame::Ipv4"),
+        };
+
+        let mut utun_cfg = UtunConfig::default();
+        utun_cfg.hotspot_smoltcp_enabled = true;
+        let mut tcp_sessions = HashMap::new();
+        let mut smol_sessions = HashMap::new();
+        let mut smol_health = SmolTcpHealthGuard::new();
+        let mut udp_sessions = HashMap::new();
+        let mut pending_dns = Vec::new();
+        let mut warmups = Vec::new();
+        let mut seq_seed = 0x1000u32;
+        let metrics = UtunMetrics::default();
+
+        handle_ipv4_packet(
+            parsed_ip,
+            PacketOrigin::HotspotBpf { client_mac, gw_mac },
+            -1,
+            -1,
+            &utun_cfg,
+            "auto",
+            true,
+            10553,
+            socks_port,
+            true,
+            true,
+            true,
+            true,
+            1340,
+            1500,
+            None,
+            Some(64),
+            &mut tcp_sessions,
+            &mut smol_sessions,
+            &mut smol_health,
+            &mut udp_sessions,
+            &mut pending_dns,
+            &mut fake_pool,
+            &mut warmups,
+            &[],
+            &mut seq_seed,
+            &metrics,
+        );
+
+        assert_eq!(smol_sessions.len(), 1);
+        assert_eq!(tcp_sessions.len(), 0);
+
+        let mut scratch = vec![0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut established = false;
+        while Instant::now() < deadline && !established {
+            for s in smol_sessions.values_mut() {
+                let o = s.drive(&mut scratch, |_| {});
+                if o.just_established || s.is_established() {
+                    established = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let _ = socks_srv.join();
+        assert!(established);
+    }
 }

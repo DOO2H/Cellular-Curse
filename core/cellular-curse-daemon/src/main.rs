@@ -46,6 +46,7 @@ fn is_already_logged_conn_err(e: &str) -> bool {
         || e.starts_with("blocked hardcoded")
         || e.starts_with("upstream connect")
         || e.starts_with("dns lookup")
+        || e.starts_with("dns blocked by upstream")
         || e.starts_with("IPv6 blocked")
         || e.starts_with("no addresses resolved")
 }
@@ -2862,9 +2863,21 @@ async fn handle_api_client(
                 new_cfg.active_preset = "custom".to_string();
                 new_cfg.sanitize();
                 let old_cfg = ctx.config.read().await.clone();
-                if let Err(e) = new_cfg.save(&ctx.config_path) {
-                    eprintln!("[cellular-curse] POST /api/config save failed ({}): {e}", ctx.config_path.display());
-                }
+                let save_err = match new_cfg.save(&ctx.config_path) {
+                    Ok(()) => None,
+                    Err(e) => {
+                        eprintln!("[cellular-curse] POST /api/config save failed ({}): {e}", ctx.config_path.display());
+                        ctx.state.write().await.push_log(
+                            "error",
+                            "system",
+                            "api",
+                            "فشل حفظ ملف الإعدادات",
+                            format!("{}: {e}", ctx.config_path.display()),
+                        );
+                        Some(e)
+                    }
+                };
+
                 let _ = darwin::keep_awake_set(new_cfg.performance.anti_lockscreen_throttle);
                 *ctx.config.write().await = new_cfg.clone();
                 adblock::sync_global_adblock_config(&new_cfg);
@@ -2930,7 +2943,15 @@ async fn handle_api_client(
                         st.previous_safe_config = None;
                     }
                 }
-                ("200 OK", "application/json", "{\"ok\":true}".to_string())
+                if let Some(e) = save_err {
+                    (
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        serde_json::json!({ "ok": false, "error": format!("فشل حفظ ملف الإعدادات: {e}") }).to_string(),
+                    )
+                } else {
+                    ("200 OK", "application/json", "{\"ok\":true}".to_string())
+                }
             }
             Err(e) => {
                 ctx.state.write().await.push_log(

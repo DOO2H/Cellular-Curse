@@ -10,7 +10,7 @@
 //! - 100% preservation of SOCKS5 0x80 client-IP tagging and ATYP=0x03 Fake-IP domain steering.
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{CongestionControl, Socket as SmolSocket, SocketBuffer, State as TcpState};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
@@ -29,11 +29,11 @@ pub const SMOLTCP_SESSION_IDLE_SECS: u64 = 90;
 /// Adaptive ring buffer sizes based on active TCP flow count.
 pub fn adaptive_tcp_buf_sizes(active_flows: usize) -> (usize, usize) {
     if active_flows < 48 {
-        // High-throughput mode (PlayStation / iPad downloads): 512 KB TX, 128 KB RX
-        (512 * 1024, 128 * 1024)
+        // High-throughput + iOS jetsam-safe: 256 KB TX window, 64 KB RX
+        (256 * 1024, 64 * 1024)
     } else {
-        // High-concurrency lean mode: 128 KB TX, 64 KB RX
-        (128 * 1024, 64 * 1024)
+        // High-concurrency lean mode: 64 KB TX, 32 KB RX
+        (64 * 1024, 32 * 1024)
     }
 }
 
@@ -104,6 +104,10 @@ impl Device for FlowDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        // Always compute valid IPv4/TCP checksums on TX; do NOT drop inbound XNU bridge100/utun
+        // packets that arrive via BPF with hardware-offloaded/partial RX checksums.
+        caps.checksum.ipv4 = Checksum::Tx;
+        caps.checksum.tcp = Checksum::Tx;
         caps
     }
 }
@@ -113,7 +117,68 @@ impl Device for FlowDevice {
 pub struct DriveOutcome {
     pub did_work: bool,
     pub dead: bool,
+    pub send_rst: bool,
+    pub just_established: bool,
     pub next_poll_ms: Option<u64>,
+}
+
+/// Automatic runtime fail-safe for the smoltcp hotspot TCP engine.
+/// If >= `FAIL_SYN_THRESHOLD` SYNs occur over >= `MIN_WINDOW_SECS` with ZERO flows
+/// reaching Established, trips runtime fallback to the legacy bridge without touching config.toml.
+#[derive(Debug)]
+pub struct SmolTcpHealthGuard {
+    window_start: Instant,
+    syns_in_window: u32,
+    established_in_window: u32,
+    pub fallback_active: bool,
+}
+
+impl SmolTcpHealthGuard {
+    pub const FAIL_SYN_THRESHOLD: u32 = 8;
+    pub const MIN_WINDOW_SECS: u64 = 5;
+    pub const WINDOW_RESET_SECS: u64 = 30;
+
+    pub fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            syns_in_window: 0,
+            established_in_window: 0,
+            fallback_active: false,
+        }
+    }
+
+    pub fn record_syn(&mut self) {
+        if self.window_start.elapsed().as_secs() >= Self::WINDOW_RESET_SECS {
+            self.window_start = Instant::now();
+            self.syns_in_window = 0;
+            self.established_in_window = 0;
+        }
+        self.syns_in_window = self.syns_in_window.saturating_add(1);
+    }
+
+    pub fn record_established(&mut self) {
+        self.established_in_window = self.established_in_window.saturating_add(1);
+    }
+
+    /// Returns `true` on the exact transition into fallback mode (so caller can log once).
+    pub fn check_trip_with_elapsed(&mut self, elapsed_secs: u64) -> bool {
+        if self.fallback_active {
+            return false;
+        }
+        if self.syns_in_window >= Self::FAIL_SYN_THRESHOLD
+            && self.established_in_window == 0
+            && elapsed_secs >= Self::MIN_WINDOW_SECS
+        {
+            self.fallback_active = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn check_trip(&mut self) -> bool {
+        let elapsed = self.window_start.elapsed().as_secs();
+        self.check_trip_with_elapsed(elapsed)
+    }
 }
 
 /// Per-flow RFC-compliant userspace TCP session bridging L3 IPv4 packets <-> upstream TcpStream.
@@ -217,8 +282,15 @@ impl<O: Copy> SmolTcpFlow<O> {
     /// Feed an inbound IPv4 TCP packet from the client into smoltcp and immediately
     /// emit any outbound IPv4 replies (SYN-ACK, ACKs, fast retransmits, data).
     pub fn ingest_ipv4(&mut self, ip_pkt: &[u8], mut emit: impl FnMut(&[u8])) -> bool {
+        if ip_pkt.len() < 20 {
+            return false;
+        }
+        let ip_len = (u16::from_be_bytes([ip_pkt[2], ip_pkt[3]]) as usize).min(ip_pkt.len());
+        if ip_len < 20 {
+            return false;
+        }
         self.last_active = Instant::now();
-        self.device.rx_queue.push_back(ip_pkt.to_vec());
+        self.device.rx_queue.push_back(ip_pkt[..ip_len].to_vec());
         let now = self.smol_now();
         let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
         let mut emitted = false;
@@ -265,14 +337,14 @@ impl<O: Copy> SmolTcpFlow<O> {
                     let method = self.hs_buf[1];
                     self.hs_buf.clear();
                     if method == 0x80 {
-                        let ip_str = self.client_ip.to_string();
-                        let ip_bytes = ip_str.as_bytes();
-                        let mut tag = Vec::with_capacity(2 + ip_bytes.len());
-                        tag.push(0x01);
-                        tag.push(ip_bytes.len() as u8);
-                        tag.extend_from_slice(ip_bytes);
+                        // Exact 6-byte binary client-IP tag expected by main.rs handle_socks5_client:
+                        // [ip0, ip1, ip2, ip3, port_hi, port_lo]
+                        let mut tag = [0u8; 6];
+                        tag[..4].copy_from_slice(&self.client_ip.octets());
+                        tag[4..6].copy_from_slice(&self.client_port.to_be_bytes());
                         if self.stream.write_all(&tag).is_err() {
                             out.dead = true;
+                            out.send_rst = true;
                             return out;
                         }
                         self.socks_state = SocksState::AuthTag;
@@ -280,12 +352,14 @@ impl<O: Copy> SmolTcpFlow<O> {
                     } else if method == 0x00 {
                         if !self.send_socks5_connect() {
                             out.dead = true;
+                            out.send_rst = true;
                             return out;
                         }
                         self.socks_state = SocksState::Connect;
                         out.did_work = true;
                     } else {
                         out.dead = true;
+                        out.send_rst = true;
                         return out;
                     }
                 }
@@ -348,6 +422,7 @@ impl<O: Copy> SmolTcpFlow<O> {
                 if self.hs_buf.len() >= 4 {
                     if self.hs_buf[0] != 0x05 || self.hs_buf[1] != 0x00 {
                         out.dead = true;
+                        out.send_rst = true;
                         return out;
                     }
                     let needed = match self.hs_buf[3] {
@@ -361,6 +436,7 @@ impl<O: Copy> SmolTcpFlow<O> {
                         self.socks_state = SocksState::Established;
                         self.last_active = Instant::now();
                         out.did_work = true;
+                        out.just_established = true;
                     }
                 }
             }
@@ -777,8 +853,176 @@ mod tests {
 
     #[test]
     fn adaptive_buf_sizes_scale_for_concurrency() {
-        assert_eq!(adaptive_tcp_buf_sizes(4), (512 * 1024, 128 * 1024));
-        assert_eq!(adaptive_tcp_buf_sizes(64), (128 * 1024, 64 * 1024));
+        assert_eq!(adaptive_tcp_buf_sizes(4), (256 * 1024, 64 * 1024));
+        assert_eq!(adaptive_tcp_buf_sizes(64), (64 * 1024, 32 * 1024));
+    }
+
+    #[test]
+    fn health_guard_trips_on_repeated_failed_syns_and_resets_when_healthy() {
+        let mut g = SmolTcpHealthGuard::new();
+        for _ in 0..8 {
+            g.record_syn();
+        }
+        // Too early (< 5s) -> does not trip
+        assert!(!g.check_trip_with_elapsed(2));
+        // After 5s with 8 SYNs and 0 established -> trips once
+        assert!(g.check_trip_with_elapsed(6));
+        assert!(g.fallback_active);
+        // Subsequent checks return false (log once)
+        assert!(!g.check_trip_with_elapsed(10));
+
+        // Healthy case: at least 1 established -> never trips
+        let mut ok = SmolTcpHealthGuard::new();
+        for _ in 0..12 {
+            ok.record_syn();
+        }
+        ok.record_established();
+        assert!(!ok.check_trip_with_elapsed(10));
+        assert!(!ok.fallback_active);
+    }
+
+    /// Realistic bridge100 reproduction test:
+    /// - Real SOCKS5 server expecting exact main.rs 0x80 6-byte binary client-IP tag + ATYP=0x03 domain
+    /// - Fake-IP destination 198.19.0.10:80 mapped to "example.test"
+    /// - Inbound client packets with 6-byte Ethernet trailing padding AND zeroed/offloaded RX checksums
+    /// - Full HTTP/1.1 GET -> 200 OK exchange verified end-to-end!
+    #[test]
+    fn bridge100_socks5_0x80_fakeip_padded_offloaded_http_roundtrip() {
+        // 1. Start mock HTTP origin server
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_srv = thread::spawn(move || {
+            let (mut conn, _) = http_listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let n = conn.read(&mut req).unwrap_or(0);
+            assert!(std::str::from_utf8(&req[..n]).unwrap_or("").starts_with("GET /ok HTTP/1.1"));
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nHELLO_IPAD!");
+            let _ = conn.shutdown(Shutdown::Write);
+        });
+
+        // 2. Start mock SOCKS5 server speaking the EXACT main.rs handle_socks5_client protocol!
+        let socks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let socks_srv = thread::spawn(move || {
+            let (mut c, _) = socks_listener.accept().unwrap();
+            c.set_nodelay(true).unwrap();
+            let mut hdr = [0u8; 2];
+            c.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], 0x05);
+            let mut methods = vec![0u8; hdr[1] as usize];
+            c.read_exact(&mut methods).unwrap();
+            assert!(methods.contains(&0x80));
+            c.write_all(&[0x05, 0x80]).unwrap();
+
+            // Exact 6-byte binary tag: [172, 20, 10, 7, port_hi, port_lo]
+            let mut tag = [0u8; 6];
+            c.read_exact(&mut tag).unwrap();
+            assert_eq!(Ipv4Addr::new(tag[0], tag[1], tag[2], tag[3]), Ipv4Addr::new(172, 20, 10, 7));
+            assert_eq!(u16::from_be_bytes([tag[4], tag[5]]), 54325);
+            c.write_all(&[0x01, 0x00]).unwrap();
+
+            // Exact SOCKS5 CONNECT with ATYP=0x03 domain ("example.test")
+            let mut req = [0u8; 4];
+            c.read_exact(&mut req).unwrap();
+            assert_eq!(req, [0x05, 0x01, 0x00, 0x03]);
+            let mut dlen = [0u8; 1];
+            c.read_exact(&mut dlen).unwrap();
+            let mut dom = vec![0u8; dlen[0] as usize];
+            c.read_exact(&mut dom).unwrap();
+            assert_eq!(String::from_utf8(dom).unwrap(), "example.test");
+            let mut port_b = [0u8; 2];
+            c.read_exact(&mut port_b).unwrap();
+            assert_eq!(u16::from_be_bytes(port_b), 80);
+
+            c.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).unwrap();
+
+            // Relay to HTTP origin
+            let mut up = TcpStream::connect(http_addr).unwrap();
+            up.set_nodelay(true).unwrap();
+            let mut buf = [0u8; 1024];
+            let n = c.read(&mut buf).unwrap();
+            up.write_all(&buf[..n]).unwrap();
+            let m = up.read(&mut buf).unwrap();
+            c.write_all(&buf[..m]).unwrap();
+            let _ = c.shutdown(Shutdown::Write);
+        });
+
+        // 3. Open non-blocking SOCKS5 client stream exactly as utun.rs open_tcp_bridge_stream does
+        let mut upstream = TcpStream::connect(socks_addr).unwrap();
+        upstream.set_nodelay(true).unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        upstream.write_all(&[0x05, 0x02, 0x80, 0x00]).unwrap();
+
+        let ipad_ip = Ipv4Addr::new(172, 20, 10, 7);
+        let fake_ip = Ipv4Addr::new(198, 19, 0, 10);
+        let mut flow = SmolTcpFlow::new(
+            (),
+            ipad_ip,
+            54325,
+            fake_ip,
+            80,
+            Some("example.test".to_string()),
+            upstream,
+            true, // REAL SOCKS5 path!
+            1500,
+            256 * 1024,
+            64 * 1024,
+            0xBEEF,
+        )
+        .unwrap();
+
+        let mut client = SimClient::new(ipad_ip, 1500);
+        client.connect(fake_ip, 80, 54325);
+        let mut scratch = vec![0u8; 16 * 1024];
+        let mut sent_http = false;
+        let mut resp = Vec::new();
+        let mut saw_established = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        while Instant::now() < deadline {
+            let cnow = client.now();
+            let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+            while let Some(mut pkt) = client.device.tx_queue.pop_front() {
+                // Simulate XNU bridge100 hardware checksum offload (zeroed TCP checksum) + Ethernet 46B min padding!
+                if pkt.len() >= 38 {
+                    pkt[36] = 0;
+                    pkt[37] = 0;
+                }
+                if pkt.len() < 46 {
+                    pkt.resize(46, 0);
+                }
+                flow.ingest_ipv4(&pkt, |reply| client.device.rx_queue.push_back(reply.to_vec()));
+            }
+
+            let out = flow.drive(&mut scratch, |reply| client.device.rx_queue.push_back(reply.to_vec()));
+            if out.just_established {
+                saw_established = true;
+            }
+
+            let cnow = client.now();
+            let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+            let sock = client.sockets.get_mut::<SmolSocket>(client.handle);
+            if !sent_http && sock.can_send() {
+                let _ = sock.send_slice(b"GET /ok HTTP/1.1\r\nHost: example.test\r\n\r\n");
+                sent_http = true;
+            }
+            while sock.can_recv() {
+                let _ = sock.recv(|d| {
+                    resp.extend_from_slice(d);
+                    (d.len(), ())
+                });
+            }
+            if resp.ends_with(b"HELLO_IPAD!") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let _ = socks_srv.join();
+        let _ = http_srv.join();
+        assert!(saw_established, "flow must reach SOCKS5 Established");
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("200 OK") && resp_str.contains("HELLO_IPAD!"), "got: {resp_str}");
     }
 
     /// Minimal faithful replica of the legacy stateless bridge's send behavior (8 segments/tick,
