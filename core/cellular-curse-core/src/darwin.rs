@@ -553,11 +553,7 @@ mod ffi {
         if ok != 0 { Some(mac) } else { None }
     }
 
-    pub fn interface_mac(ifname: &str) -> Option<[u8; 6]> {
-    ffi::interface_mac(ifname)
-}
-
-pub fn open_bpf_iface(ifname: &str) -> Result<(i32, usize), i32> {
+    pub fn open_bpf_iface(ifname: &str) -> Result<(i32, usize), i32> {
         let c = CString::new(ifname).map_err(|_| 22)?;
         let mut buflen = 0i32;
         let mut err = 0i32;
