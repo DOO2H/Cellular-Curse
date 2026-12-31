@@ -21,11 +21,11 @@ pub const DARWIN_AF_INET6: u32 = 30;
 const IP_PROTO_ICMP: u8 = 1;
 const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
-const UDP_SESSION_IDLE_SECS: u64 = 120;
+const UDP_SESSION_IDLE_SECS: u64 = 240;
 const TCP_SESSION_IDLE_SECS: u64 = 75;
 const MAX_UDP_SESSIONS: usize = 1024;
 const MAX_UDP_ALLOWED_PEERS: usize = 512;
-const MAX_UDP_RECV_PER_TICK: usize = 16;
+const MAX_UDP_RECV_PER_TICK: usize = 64;
 const MAX_TCP_SESSIONS: usize = 1024;
 const TCP_MAX_SEG_PAYLOAD: usize = 1340;
 
@@ -100,6 +100,7 @@ pub struct UtunMetrics {
     pub dns_v4_sink_armed: AtomicBool,
     pub dns_v6_sink_armed: AtomicBool,
     pub utun_v6_dns_routes: AtomicUsize,
+    pub max_pkt_us_1m: AtomicU64,
 }
 
 impl UtunMetrics {
@@ -143,6 +144,7 @@ impl UtunMetrics {
             dns_v6_sink_armed: self.dns_v6_sink_armed.load(Ordering::Relaxed),
             utun_v6_dns_routes: self.utun_v6_dns_routes.load(Ordering::Relaxed),
             rss_kb: darwin::process_rss_kb(),
+            max_pkt_us_1m: self.max_pkt_us_1m.load(Ordering::Relaxed),
             last_error: last_error.to_string(),
         }
     }
@@ -1348,7 +1350,7 @@ fn open_tcp_bridge_stream(
 ) -> Option<(TcpStream, bool)> {
     if socks5_port > 0 {
         let proxy_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, socks5_port));
-        if let Ok(mut stream) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(300)) {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100)) {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_nonblocking(true);
             // Offer local client-tag auth (0x80) to preserve real hotspot/iPhone src_ip, plus no-auth (0x00)
@@ -1558,6 +1560,40 @@ fn handle_ipv4_packet(
             } else {
                 None
             };
+            // Instant TCP RST if target is 0.0.0.0 or maps to an adblock-blocked domain (zero timeout/hang)
+            let tcp_blocked = dst_ip.is_unspecified()
+                || remote_domain
+                    .as_deref()
+                    .and_then(|d| {
+                        let dev = match origin {
+                            PacketOrigin::Utun => "iPhone".to_string(),
+                            PacketOrigin::HotspotBpf { .. } => src_ip.to_string(),
+                        };
+                        let mac_s = match origin {
+                            PacketOrigin::HotspotBpf { client_mac, .. } => {
+                                Some(crate::adblock::format_mac(client_mac))
+                            }
+                            PacketOrigin::Utun => None,
+                        };
+                        crate::adblock::check_and_record_global(d, &dev, mac_s.as_deref())
+                    })
+                    .is_some();
+            if tcp_blocked {
+                let rst = build_ipv4_tcp_packet_with_mss(
+                    dst_ip,
+                    dst_port,
+                    src_ip,
+                    src_port,
+                    0,
+                    seq_num.wrapping_add(1),
+                    TCP_FLAG_RST | TCP_FLAG_ACK,
+                    0,
+                    None,
+                    &[],
+                );
+                let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &rst, metrics);
+                return;
+            }
             if let Some((stream, use_socks5)) =
                 open_tcp_bridge_stream(socks5_port, dst_ip, dst_port, uplink_iface)
             {
@@ -1698,6 +1734,30 @@ fn handle_ipv4_packet(
 
         // Intercept UDP/53 DNS to local Smart DNS (DoT/DoH + AAAA/HTTPS policy)
         if dst_port == 53 && utun_cfg.intercept_dns && dns_enabled {
+            // Built-in Ad, Tracker & Pop-up/Threat blocking BEFORE stripping/Fake-IP/upstream (instant 0.0.0.0 / ::)
+            if let Some(q) = crate::dns::parse_dns_question(payload) {
+                let dev_label = match origin {
+                    PacketOrigin::Utun => "iPhone".to_string(),
+                    PacketOrigin::HotspotBpf { .. } => src_ip.to_string(),
+                };
+                let mac_s = match origin {
+                    PacketOrigin::HotspotBpf { client_mac, .. } => {
+                        Some(crate::adblock::format_mac(client_mac))
+                    }
+                    PacketOrigin::Utun => None,
+                };
+                if crate::adblock::check_and_record_global(&q.qname, &dev_label, mac_s.as_deref())
+                    .is_some()
+                {
+                    let blocked_reply = crate::dns::build_adblock_dns_response(payload, q.qtype);
+                    let resp_ip =
+                        build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &blocked_reply);
+                    if send_reply_ipv4(origin, utun_fd, bpf_fd, &resp_ip, metrics) {
+                        metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
+            }
             // Strip HTTPS (65) / SVCB (64) for iPhone utun too when QUIC blocking is enabled,
             // preventing Safari/apps from bypassing AdGuard/utun via ipv6hint, alpn=h3, or ECH.
             if matches!(origin, PacketOrigin::Utun) && block_quic {
@@ -1793,6 +1853,19 @@ fn handle_ipv4_packet(
             if let Some(icmp_err) = build_icmp_port_unreachable(dst_ip, src_ip, ip_pkt) {
                 let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &icmp_err, metrics);
             }
+        } else if dst_ip.is_unspecified()
+            || (matches!(origin, PacketOrigin::HotspotBpf { .. })
+                && FakeIpPool::is_fake_ip(dst_ip)
+                && fake_ip_pool
+                    .lookup_domain(dst_ip)
+                    .and_then(crate::adblock::check_domain_global)
+                    .is_some())
+        {
+            // Instant ICMP Port Unreachable for blocked UDP/QUIC flows (no timeout/hang)
+            if let Some(icmp_err) = build_icmp_port_unreachable(dst_ip, src_ip, ip_pkt) {
+                let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &icmp_err, metrics);
+            }
+            return;
         } else if utun_cfg.relay_udp {
             let key = ClientUdpKey {
                 client_ip: src_ip,
@@ -1896,10 +1969,95 @@ fn run_utun_loop(
     let mut fake_ip_warmups: Vec<PendingFakeIpWarmup> = Vec::new();
     let mut arp_table: HashMap<Ipv4Addr, [u8; 6]> = HashMap::new();
     let mut last_gc = Instant::now();
-    let mut last_fwd_check = Instant::now();
     let mut seq_seed: u32 = 0x1020_3040;
+    let mut poll_fds: Vec<i32> = Vec::with_capacity(256);
+
+    // 1-minute sliding max per-tick packet processing latency tracker (microseconds)
+    let mut lat_window_start = Instant::now();
+    let mut lat_cur_max_us: u64 = 0;
+    let mut lat_prev_max_us: u64 = 0;
+
+    // Off-path background hotspot interface & sysctl drift monitor thread:
+    // NEVER run getifaddrs() or sysctl() on the packet-forwarding thread (eliminates periodic game freezes).
+    #[derive(Clone, Default)]
+    struct HotspotProbeState {
+        live_gw: Option<Ipv4Addr>,
+        live_subnet: Option<Ipv4Subnet>,
+        live_mac: Option<[u8; 6]>,
+    }
+    let hs_probe_gen = Arc::new(AtomicU64::new(0));
+    let hs_probe_state = Arc::new(std::sync::Mutex::new(HotspotProbeState {
+        live_gw: hotspot_gw_ip,
+        live_subnet: hotspot_subnet,
+        live_mac: hotspot_gw_mac,
+    }));
+    let hs_router_flag = Arc::new(AtomicBool::new(hotspot_router_active));
+    let mut last_seen_probe_gen: u64 = 0;
+    let mon_stop = Arc::new(AtomicBool::new(false));
+    struct MonStopGuard(Arc<AtomicBool>);
+    impl Drop for MonStopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _mon_stop_guard = MonStopGuard(Arc::clone(&mon_stop));
+    {
+        let mon_stop_t = Arc::clone(&mon_stop);
+        let mon_gen = Arc::clone(&hs_probe_gen);
+        let mon_state = Arc::clone(&hs_probe_state);
+        let mon_router_active = Arc::clone(&hs_router_flag);
+        let mon_hs_if = guard.hotspot_if.clone();
+        let _ = std::thread::Builder::new()
+            .name("cc-hotspot-monitor".to_string())
+            .spawn(move || {
+                let mut prev_gw: Option<Ipv4Addr> = mon_state.lock().ok().and_then(|s| s.live_gw);
+                while !mon_stop_t.load(Ordering::Relaxed) {
+                    for _ in 0..30 {
+                        if mon_stop_t.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let hs_cidr = darwin::interface_ipv4_cidr(&mon_hs_if);
+                    let live_gw: Option<Ipv4Addr> = hs_cidr
+                        .as_ref()
+                        .map(|(gw, _)| gw.clone())
+                        .or_else(|| darwin::interface_ipv4_addr(&mon_hs_if))
+                        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+                    if live_gw != prev_gw {
+                        let live_subnet = live_gw.map(|gw| {
+                            hs_cidr
+                                .as_ref()
+                                .and_then(|(_, cidr)| Ipv4Subnet::parse_cidr(cidr, gw))
+                                .unwrap_or_else(|| Ipv4Subnet::from_gateway_default(gw))
+                        });
+                        let live_mac = if live_gw.is_some() {
+                            darwin::interface_mac(&mon_hs_if)
+                        } else {
+                            None
+                        };
+                        if let Ok(mut st) = mon_state.lock() {
+                            st.live_gw = live_gw;
+                            st.live_subnet = live_subnet;
+                            st.live_mac = live_mac;
+                        }
+                        prev_gw = live_gw;
+                        mon_gen.fetch_add(1, Ordering::Release);
+                    }
+                    if mon_router_active.load(Ordering::Relaxed) && live_gw.is_some() {
+                        if darwin::sysctl_get_i32("net.inet.ip.forwarding") != Some(0) {
+                            let _ = darwin::sysctl_set_i32("net.inet.ip.forwarding", 0);
+                        }
+                        if darwin::sysctl_get_i32("net.inet6.ip6.forwarding") != Some(0) {
+                            let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
+                        }
+                    }
+                }
+            });
+    }
 
     while !stop_flag.load(Ordering::Relaxed) {
+        let tick_start = Instant::now();
         let mut did_work = false;
         let bpf_fd = guard.bpf_fd;
 
@@ -1967,6 +2125,42 @@ fn run_utun_loop(
                                                 {
                                                     let dns_payload = &l4[8..udp_len];
                                                     if let Some(q) = crate::dns::parse_dns_question(dns_payload) {
+                                                        // 0. Built-in Ad, Tracker & Pop-up/Threat blocking BEFORE stripping/Fake-IP/upstream
+                                                        let mac_str = crate::adblock::format_mac(src_mac);
+                                                        let dev_label = arp_table
+                                                            .iter()
+                                                            .find(|(_, m)| **m == src_mac)
+                                                            .map(|(ip, _)| ip.to_string())
+                                                            .unwrap_or_else(|| src_v6.to_string());
+                                                        if crate::adblock::check_and_record_global(
+                                                            &q.qname,
+                                                            &dev_label,
+                                                            Some(&mac_str),
+                                                        )
+                                                        .is_some()
+                                                        {
+                                                            let blocked_reply =
+                                                                crate::dns::build_adblock_dns_response(
+                                                                    dns_payload,
+                                                                    q.qtype,
+                                                                );
+                                                            let resp_v6 = build_ipv6_udp_packet(
+                                                                dst_v6,
+                                                                dst_port,
+                                                                src_v6,
+                                                                src_port,
+                                                                &blocked_reply,
+                                                            );
+                                                            let eth = build_eth_ipv6_frame(
+                                                                src_mac, gw_mac, &resp_v6,
+                                                            );
+                                                            if darwin::bpf_write(bpf_fd, &eth).is_ok() {
+                                                                metrics
+                                                                    .dns_intercepted
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                            }
+                                                            continue;
+                                                        }
                                                         // 1. Strip AAAA (28) / SVCB (64) / HTTPS (65) synchronously over IPv6!
                                                         if should_strip_hotspot_dns_qtype(q.qtype, hotspot_router_active, block_clients_ipv6) {
                                                             let empty = crate::dns::build_empty_noerror_response(dns_payload);
@@ -2138,6 +2332,35 @@ fn run_utun_loop(
                                                         // Synchronously strip AAAA (28) & HTTPS/SVCB (65/64) for hotspot clients
                                                         // (<0.05ms, beats iOS mDNSResponder and fixes 127.0.0.1 peer misclassification)
                                                         if let Some(q) = crate::dns::parse_dns_question(payload) {
+                                                            let mac_str = crate::adblock::format_mac(src_mac);
+                                                            if crate::adblock::check_and_record_global(
+                                                                &q.qname,
+                                                                &src_ip.to_string(),
+                                                                Some(&mac_str),
+                                                            )
+                                                            .is_some()
+                                                            {
+                                                                let blocked_reply =
+                                                                    crate::dns::build_adblock_dns_response(
+                                                                        payload,
+                                                                        q.qtype,
+                                                                    );
+                                                                let resp_ip = build_ipv4_udp_packet(
+                                                                    dst_ip,
+                                                                    dst_port,
+                                                                    src_ip,
+                                                                    src_port,
+                                                                    &blocked_reply,
+                                                                );
+                                                                if send_reply_ipv4(
+                                                                    origin, fd, bpf_fd, &resp_ip, metrics,
+                                                                ) {
+                                                                    metrics
+                                                                        .dns_intercepted
+                                                                        .fetch_add(1, Ordering::Relaxed);
+                                                                }
+                                                                continue;
+                                                            }
                                                             if should_strip_hotspot_dns_qtype(
                                                                 q.qtype,
                                                                 hotspot_router_active,
@@ -2362,6 +2585,38 @@ fn run_utun_loop(
                                     if dst_port == 53 && udp_len >= 8 && udp_len <= l4.len() {
                                         let dns_payload = &l4[8..udp_len];
                                         if let Some(q) = crate::dns::parse_dns_question(dns_payload) {
+                                            if crate::adblock::check_and_record_global(
+                                                &q.qname,
+                                                "iPhone",
+                                                None,
+                                            )
+                                            .is_some()
+                                            {
+                                                let blocked_reply =
+                                                    crate::dns::build_adblock_dns_response(
+                                                        dns_payload,
+                                                        q.qtype,
+                                                    );
+                                                let resp_v6 = build_ipv6_udp_packet(
+                                                    dst_v6,
+                                                    dst_port,
+                                                    src_v6,
+                                                    src_port,
+                                                    &blocked_reply,
+                                                );
+                                                if write_utun_ipv6(fd, &resp_v6).is_ok() {
+                                                    metrics
+                                                        .dns_intercepted
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    metrics
+                                                        .packets_tx
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    metrics
+                                                        .bytes_tx
+                                                        .fetch_add(resp_v6.len() as u64, Ordering::Relaxed);
+                                                }
+                                                continue;
+                                            }
                                             if (block_quic && (q.qtype == 64 || q.qtype == 65))
                                                 || (utun_cfg.drop_ipv6_in_tunnel && q.qtype == 28)
                                             {
@@ -2840,18 +3095,15 @@ fn run_utun_loop(
             }));
         }
 
-        // 3b. Periodic idempotent hotspot hot-attach, sink re-bind & forwarding drift guard (every 3s):
-        // works regardless of whether Personal Hotspot comes up before or after the daemon starts/restarts.
-        if last_fwd_check.elapsed() >= Duration::from_secs(3) {
+        // 3b. Lock-free atomic check for hotspot interface state changes from background monitor thread.
+        // Zero syscalls (no getifaddrs/sysctl) during steady-state packet forwarding!
+        let cur_probe_gen = hs_probe_gen.load(Ordering::Acquire);
+        if cur_probe_gen != last_seen_probe_gen {
+            last_seen_probe_gen = cur_probe_gen;
             let hs_if = guard.hotspot_if.clone();
-            let hs_cidr = darwin::interface_ipv4_cidr(&hs_if);
-            let live_gw: Option<Ipv4Addr> = hs_cidr
-                .as_ref()
-                .map(|(gw, _)| gw.clone())
-                .or_else(|| darwin::interface_ipv4_addr(&hs_if))
-                .and_then(|s| s.parse::<Ipv4Addr>().ok());
+            let probe = hs_probe_state.lock().ok().map(|s| s.clone()).unwrap_or_default();
 
-            if let Some(gw) = live_gw {
+            if let Some(gw) = probe.live_gw {
                 let need_reopen = guard.bpf_fd < 0 || hotspot_gw_ip != Some(gw);
                 if need_reopen && (utun_cfg.hotspot_router_enabled || (utun_cfg.intercept_dns && dns_enabled)) {
                     if guard.gw_dns_sink_v6_fd >= 0 {
@@ -2873,19 +3125,15 @@ fn run_utun_loop(
                             bpf_buf.resize(bpf_buflen.max(32768), 0);
                         }
                         hotspot_gw_ip = Some(gw);
-                        hotspot_subnet = Some(
-                            hs_cidr
-                                .as_ref()
-                                .and_then(|(_, cidr)| Ipv4Subnet::parse_cidr(cidr, gw))
-                                .unwrap_or_else(|| Ipv4Subnet::from_gateway_default(gw)),
-                        );
-                        hotspot_gw_mac = darwin::interface_mac(&hs_if);
+                        hotspot_subnet = probe.live_subnet.or_else(|| Some(Ipv4Subnet::from_gateway_default(gw)));
+                        hotspot_gw_mac = probe.live_mac;
                     }
                 }
                 if utun_cfg.hotspot_router_enabled && guard.bpf_fd >= 0 && !hotspot_router_active {
                     if let Ok(flag_path) = disable_ip_forwarding_safely(&hs_if) {
                         guard.forwarding_flag_path = Some(flag_path);
                         hotspot_router_active = true;
+                        hs_router_flag.store(true, Ordering::Relaxed);
                         metrics.hotspot_router_active.store(true, Ordering::SeqCst);
                         metrics.ip_forwarding_disabled.store(true, Ordering::SeqCst);
                     }
@@ -2901,15 +3149,8 @@ fn run_utun_loop(
                             guard.gw_dns_sink_v6_fd = sfd6;
                         }
                     }
-                    if darwin::sysctl_get_i32("net.inet.ip.forwarding") != Some(0) {
-                        let _ = darwin::sysctl_set_i32("net.inet.ip.forwarding", 0);
-                    }
-                    if darwin::sysctl_get_i32("net.inet6.ip6.forwarding") != Some(0) {
-                        let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
-                    }
                 }
             } else if guard.bpf_fd >= 0 || hotspot_router_active {
-                // Hotspot interface went down: cleanly detach so it re-arms cleanly when re-enabled
                 restore_ip_forwarding(&guard.forwarding_flag_path, &hs_if, guard.restore_clients_v6);
                 guard.forwarding_flag_path = None;
                 if guard.gw_dns_sink_v6_fd >= 0 {
@@ -2925,6 +3166,7 @@ fn run_utun_loop(
                     guard.bpf_fd = -1;
                 }
                 hotspot_router_active = false;
+                hs_router_flag.store(false, Ordering::Relaxed);
                 hotspot_gw_ip = None;
                 hotspot_subnet = None;
                 hotspot_gw_mac = None;
@@ -2936,7 +3178,6 @@ fn run_utun_loop(
             metrics.dns_v6_ll_armed.store(guard.bpf_fd >= 0 && dns_enabled, Ordering::Relaxed);
             metrics.dns_v4_sink_armed.store(guard.gw_dns_sink_fd >= 0, Ordering::Relaxed);
             metrics.dns_v6_sink_armed.store(guard.gw_dns_sink_v6_fd >= 0, Ordering::Relaxed);
-            last_fwd_check = Instant::now();
         }
 
         // 4. Periodic GC of idle UDP and TCP sessions
@@ -2951,8 +3192,64 @@ fn run_utun_loop(
             last_gc = Instant::now();
         }
 
-        if !did_work {
-            std::thread::sleep(Duration::from_millis(1));
+        if did_work {
+            let elapsed_us = tick_start.elapsed().as_micros() as u64;
+            if elapsed_us > lat_cur_max_us {
+                lat_cur_max_us = elapsed_us;
+            }
+            if lat_window_start.elapsed() >= Duration::from_secs(60) {
+                lat_prev_max_us = lat_cur_max_us;
+                lat_cur_max_us = 0;
+                lat_window_start = Instant::now();
+            }
+            metrics
+                .max_pkt_us_1m
+                .store(lat_cur_max_us.max(lat_prev_max_us), Ordering::Relaxed);
+        } else {
+            if lat_window_start.elapsed() >= Duration::from_secs(60) {
+                lat_prev_max_us = lat_cur_max_us;
+                lat_cur_max_us = 0;
+                lat_window_start = Instant::now();
+                metrics
+                    .max_pkt_us_1m
+                    .store(lat_prev_max_us, Ordering::Relaxed);
+            }
+            // Event-driven poll(2) over utun + BPF + all active UDP/TCP/DNS sockets:
+            // wakes in microseconds when any packet arrives (eliminates iOS timer-coalesced sleep latency).
+            #[cfg(unix)]
+            {
+                poll_fds.clear();
+                if fd >= 0 {
+                    poll_fds.push(fd);
+                }
+                if guard.bpf_fd >= 0 {
+                    poll_fds.push(guard.bpf_fd);
+                }
+                for s in udp_sessions.values() {
+                    poll_fds.push(s.socket.as_raw_fd());
+                }
+                for s in tcp_sessions.values() {
+                    poll_fds.push(s.stream.as_raw_fd());
+                }
+                for q in &pending_dns {
+                    poll_fds.push(q.socket.as_raw_fd());
+                }
+                for q in &pending_dns_v6 {
+                    poll_fds.push(q.socket.as_raw_fd());
+                }
+                for q in &pending_utun_dns_v6 {
+                    poll_fds.push(q.socket.as_raw_fd());
+                }
+                if poll_fds.is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
+                } else {
+                    let _ = darwin::poll_read_fds(&poll_fds, 15);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
     metrics.udp_sessions.store(0, Ordering::Relaxed);
@@ -4163,6 +4460,40 @@ resolver #1
         }
         assert!(pool.len() <= FAKE_IP_POOL_MAX_ENTRIES);
         assert_eq!(pool.lookup_domain(hot_ip), Some("hot.pornhub.com"));
+    }
+
+    #[test]
+    fn adblock_blocks_ads_immediately_while_censored_sites_keep_fake_ip_and_socks_domain_steering() {
+        let dir = std::env::temp_dir().join(format!("cc_utun_ab_reg_{}", std::process::id()));
+        let engine = crate::adblock::AdBlockEngine::new(dir);
+        let mut pool = FakeIpPool::new();
+
+        // 1. Ad domain is blocked immediately with 0.0.0.0 (A) / :: (AAAA) / empty NOERROR (HTTPS)
+        //    and MUST NEVER be allocated a Fake-IP.
+        assert!(engine.check_domain("googleads.g.doubleclick.net").is_some());
+        let q_a = crate::dns::build_dns_query("googleads.g.doubleclick.net", 1).unwrap();
+        let r_a = crate::dns::build_adblock_dns_response(&q_a, 1);
+        assert_eq!(extract_first_dns_a_record(&r_a), Some(Ipv4Addr::UNSPECIFIED));
+
+        let q_aaaa = crate::dns::build_dns_query("googleads.g.doubleclick.net", 28).unwrap();
+        let r_aaaa = crate::dns::build_adblock_dns_response(&q_aaaa, 28);
+        assert_eq!(crate::dns::classify_upstream_dns_response(&r_aaaa), crate::dns::DirectDnsResult::BlockedByUpstream);
+
+        let q_https = crate::dns::build_dns_query("googleads.g.doubleclick.net", 65).unwrap();
+        let r_https = crate::dns::build_adblock_dns_response(&q_https, 65);
+        assert_eq!(r_https[3] & 0x0F, 0); // NOERROR
+        assert_eq!(u16::from_be_bytes([r_https[6], r_https[7]]), 0); // 0 answers
+
+        // 2. Censored-but-not-ad domain is NOT blocked by adblock, gets a Fake-IP 198.19.x.y,
+        //    and steers TCP flows via SOCKS5 ATYP=0x03 (DOMAINNAME).
+        assert!(engine.check_domain("pornhub.com").is_none());
+        assert!(engine.check_domain("ei.phncdn.com").is_none());
+        assert!(FakeIpPool::should_use_fake_ip("pornhub.com", &[]));
+        let fake_ip = pool.get_or_alloc("pornhub.com");
+        assert!(FakeIpPool::is_fake_ip(fake_ip));
+        let socks_req = build_socks5_connect_req(fake_ip, 443, pool.lookup_domain(fake_ip));
+        assert_eq!(&socks_req[..5], &[0x05, 0x01, 0x00, 0x03, 11]);
+        assert_eq!(&socks_req[5..16], b"pornhub.com");
     }
 
 }

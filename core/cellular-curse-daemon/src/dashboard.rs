@@ -128,6 +128,37 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
     </div>
 
     <div class="card">
+      <h2>
+        <span>🛡️ حجب الإعلانات والمتتبعات والنوافذ المنبثقة (AdBlock)</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <label class="pill" style="cursor:pointer;display:flex;align-items:center;gap:6px">
+            <input type="checkbox" id="ab_enabled" checked onchange="toggleAdBlock(this.checked)">
+            <span id="ab_status_lbl">مفعّل</span>
+          </label>
+          <button class="sec sm" onclick="updateAdBlockLists()">🔄 تحديث القوائم</button>
+          <button class="danger sm" onclick="resetAdBlockStats()">🧹 تصفير الإحصائيات</button>
+        </div>
+      </h2>
+      <div class="kpis" style="margin-bottom:10px">
+        <div class="kpi"><div class="k">إعلانات محجوبة</div><div class="v" id="abAds">0</div><div class="s">Ads</div></div>
+        <div class="kpi"><div class="k">متتبعات محجوبة</div><div class="v" id="abTrk">0</div><div class="s">Trackers</div></div>
+        <div class="kpi"><div class="k">نوافذ منبثقة وتهديدات</div><div class="v" id="abPop">0</div><div class="s">Pop-Ups / Threats</div></div>
+        <div class="kpi"><div class="k">النطاقات المحمّلة</div><div class="v" id="abDoms">0</div><div class="s" id="abMem">0 KB</div></div>
+        <div class="kpi"><div class="k">أقصى زمن حزمة (1د)</div><div class="v mono" id="stMaxLat">0 µs</div><div class="s">Hotspot Fast-Path</div></div>
+      </div>
+      <div id="abDevices" class="sub" style="margin-bottom:8px">لا توجد بيانات أجهزة بعد.</div>
+      <details>
+        <summary class="sub" style="cursor:pointer;padding:4px 0">📜 سجل النطاقات المحجوبة مؤخراً (<span id="abRecCnt">0</span>)</summary>
+        <div style="overflow-x:auto;max-height:260px;overflow-y:auto;margin-top:6px">
+          <table>
+            <thead><tr><th>الوقت</th><th>الجهاز</th><th>النطاق</th><th>التصنيف</th><th>القائمة</th></tr></thead>
+            <tbody id="abRecentBody"></tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+
+    <div class="card">
       <h2>🎯 أوضاع التشغيل السريعة (Cellular Curse Presets)</h2>
       <div class="presets">
         <button class="preset" onclick="applyPreset('balanced')">⚖️ متوازن (Balanced)</button>
@@ -679,6 +710,7 @@ async function refresh(syncForm=false){
         box.innerHTML=`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">${p1}${p2}${p3}${p4}</div><div style="color:#e2e8f0;font-weight:600">${esc(v6.summary_ar||'')}</div>${addrLine}`;
       }
     }
+    renderAdBlock(d.adblock||null, d.utun_status||null);
     renderGateways(d.gateways||[]);
     renderDevices(d.devices||[]);
     renderConnections();
@@ -793,6 +825,40 @@ async function connAct(id,action){await api('/api/conn','POST',{id,action});toas
 async function devAct(client_ip,action){await api('/api/device','POST',{client_ip,action});toast('تم تنفيذ الأمر على الجهاز');await refresh(false);}
 async function applyPreset(preset){const r=await api('/api/preset','POST',{preset});toast((r&&r.message)?r.message:'تم تفعيل الوضع');await refresh(true);}
 async function flushDnsCache(){const r=await api('/api/dns/flush','POST',{});toast('تم مسح كاش DNS (جيل #'+(r&&r.epoch?r.epoch:'')+')');await refresh(false);}
+function renderAdBlock(ab, ut){
+  if(ut){
+    const us=ut.max_pkt_us_1m||0;
+    document.getElementById('stMaxLat').textContent=us>=1000?(us/1000).toFixed(2)+' ms':us+' µs';
+  }
+  if(!ab)return;
+  const cb=document.getElementById('ab_enabled');
+  if(cb)cb.checked=!!ab.enabled;
+  const lbl=document.getElementById('ab_status_lbl');
+  if(lbl)lbl.textContent=ab.enabled?(ab.updating?'جارٍ التحديث...':'مفعّل تلقائياً'):'متوقف';
+  document.getElementById('abAds').textContent=(ab.ads_blocked||0).toLocaleString();
+  document.getElementById('abTrk').textContent=(ab.trackers_blocked||0).toLocaleString();
+  document.getElementById('abPop').textContent=(ab.popups_threats_blocked||0).toLocaleString();
+  document.getElementById('abDoms').textContent=(ab.total_domains_loaded||0).toLocaleString();
+  const kb=ab.estimated_memory_kb||0;
+  document.getElementById('abMem').textContent=kb>=1024?(kb/1024).toFixed(2)+' MB RAM':kb+' KB RAM';
+  const devs=ab.per_device||[];
+  const devEl=document.getElementById('abDevices');
+  if(!devs.length){devEl.textContent='لا توجد نطاقات محجوبة مسجلة بعد.';}
+  else{
+    devEl.innerHTML=devs.map(x=>`<span class="chip" style="margin:2px">${esc(x.device)}${x.mac?' ('+esc(x.mac)+')':''}: إعلانات ${x.ads_blocked} • متتبعات ${x.trackers_blocked} • منبثقة ${x.popups_threats_blocked||0}</span>`).join('');
+  }
+  const rec=ab.recent||[];
+  document.getElementById('abRecCnt').textContent=rec.length;
+  const tb=document.getElementById('abRecentBody');
+  tb.innerHTML=rec.slice(0,100).map(r=>{
+    const cat=r.category==='trackers'?'<span class="chip info">متتبع</span>':(r.category==='popups_threats'?'<span class="chip warn">منبثقة/تهديد</span>':'<span class="chip">إعلان</span>');
+    const t=r.ts_unix?new Date(r.ts_unix*1000).toLocaleTimeString():'-';
+    return `<tr><td class="mono">${esc(t)}</td><td class="mono">${esc(r.device)}</td><td class="mono">${esc(r.domain)}</td><td>${cat}</td><td class="mono">${esc(r.list)}</td></tr>`;
+  }).join('');
+}
+async function toggleAdBlock(en){await api('/api/adblock/toggle','POST',{enabled:!!en});toast(en?'تم تفعيل حجب الإعلانات والمتتبعات':'تم إيقاف حجب الإعلانات والمتتبعات');await refresh(true);}
+async function resetAdBlockStats(){await api('/api/adblock/reset','POST',{});toast('تم تصفير إحصائيات حجب الإعلانات');await refresh(false);}
+async function updateAdBlockLists(){await api('/api/adblock/update','POST',{});toast('بدأ تحديث قوائم الحجب في الخلفية...');await refresh(false);}
 async function clearLogs(){await api('/api/logs/clear','POST',{});toast('تم مسح السجل');await refresh(false);}
 async function runSpeedTest(){document.getElementById('speedResult').textContent='جارٍ تنشيط الراديو وقياس السرعة...';await api('/api/speedtest','POST',{streams:4});toast('اكتمل اختبار السرعة');await refresh(false);}
 refresh(true);setInterval(()=>refresh(false),2000);

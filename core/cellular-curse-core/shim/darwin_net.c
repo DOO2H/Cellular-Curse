@@ -1446,7 +1446,7 @@ int32_t np_open_bpf_iface(const char *ifname, int32_t *buflen_out, int32_t *err_
         return -1;
     }
 
-    unsigned int req_blen = 65536u;
+    unsigned int req_blen = 131072u;
     (void)ioctl(fd, BIOCSBLEN, &req_blen);
 
     struct ifreq ifr;
@@ -1679,3 +1679,31 @@ uint64_t np_process_rss_kb(void) {
     return 0;
 }
 #endif
+
+#include <poll.h>
+
+/* Event-driven readiness wait over up to 2048 file descriptors (utun + BPF + UDP/TCP sockets).
+ * Wakes in microseconds on packet arrival, eliminating iOS timer-coalesced sleep() latency. */
+int32_t np_poll_read_fds(const int32_t *fds, size_t count, int32_t timeout_ms) {
+    if (fds == NULL || count == 0) {
+        return 0;
+    }
+    if (count > 2048) {
+        count = 2048;
+    }
+    struct pollfd pfds[2048];
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (fds[i] >= 0) {
+            pfds[n].fd = fds[i];
+            pfds[n].events = POLLIN;
+            pfds[n].revents = 0;
+            n++;
+        }
+    }
+    if (n == 0) {
+        return 0;
+    }
+    int rc = poll(pfds, (nfds_t)n, timeout_ms);
+    return (rc < 0) ? -1 : (int32_t)rc;
+}

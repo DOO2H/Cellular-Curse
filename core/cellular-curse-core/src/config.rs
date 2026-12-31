@@ -388,6 +388,26 @@ impl Default for UiConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AdBlockConfig {
+    pub enabled: bool,
+    pub auto_update_hours: u64,
+    pub custom_blocklist: Vec<String>,
+    pub custom_allowlist: Vec<String>,
+}
+
+impl Default for AdBlockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_update_hours: 24,
+            custom_blocklist: Vec::new(),
+            custom_allowlist: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CellularCurseConfig {
     pub safe_standby: bool,
     pub deadman_switch_secs: u64,
@@ -398,6 +418,7 @@ pub struct CellularCurseConfig {
     pub ipv6: Ipv6Config,
     pub performance: PerformanceConfig,
     pub dns: DnsConfig,
+    pub adblock: AdBlockConfig,
     pub utun: UtunConfig,
     pub ui: UiConfig,
     pub rules: HashMap<String, HostRule>,
@@ -417,6 +438,7 @@ impl Default for CellularCurseConfig {
             ipv6: Ipv6Config::default(),
             performance: PerformanceConfig::default(),
             dns: DnsConfig::default(),
+            adblock: AdBlockConfig::default(),
             utun: UtunConfig::default(),
             ui: UiConfig::default(),
             rules: HashMap::new(),
@@ -872,6 +894,20 @@ mod tests {
         assert_eq!(loaded.dns.dot_sni, "dns.adguard-dns.com");
         assert_eq!(loaded.ui.allow_lan_dashboard, true);
         assert_eq!(loaded.ui.lan_password, "secret");
+        assert_eq!(loaded.adblock.enabled, true);
+    }
+
+    #[test]
+    fn adblock_defaults_on_when_key_missing_from_existing_config_toml() {
+        let legacy_toml = r#"
+safe_standby = false
+[dns]
+enabled = true
+dot_primary = "94.140.14.14:853"
+"#;
+        let parsed: CellularCurseConfig = toml::from_str(legacy_toml).expect("parse legacy toml");
+        assert!(parsed.adblock.enabled, "adblock must default ON when missing from config.toml");
+        assert_eq!(parsed.adblock.auto_update_hours, 24);
     }
 
 }

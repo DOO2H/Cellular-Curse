@@ -159,6 +159,25 @@ final class CellularCurseClient: ObservableObject {
         }
     }
 
+    func toggleAdBlock(_ enabled: Bool) async {
+        struct TogglePayload: Encodable { let enabled: Bool }
+        if await postJSON(path: "api/adblock/toggle", payload: TogglePayload(enabled: enabled)) {
+            await fetchStatus(syncForm: true)
+        }
+    }
+
+    func resetAdBlockStats() async {
+        if await postJSON(path: "api/adblock/reset", payload: [String: String]()) {
+            await fetchStatus(syncForm: false)
+        }
+    }
+
+    func updateAdBlockLists() async {
+        if await postJSON(path: "api/adblock/update", payload: [String: String]()) {
+            await fetchStatus(syncForm: false)
+        }
+    }
+
     func clearLogs() async {
         if await postJSON(path: "api/logs/clear", payload: [String: String]()) {
             await fetchStatus(syncForm: false)

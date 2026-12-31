@@ -158,6 +158,8 @@ pub struct UtunStatus {
     pub utun_v6_dns_routes: usize,
     #[serde(default)]
     pub rss_kb: u64,
+    #[serde(default)]
+    pub max_pkt_us_1m: u64,
     pub last_error: String,
 }
 
@@ -185,6 +187,8 @@ pub struct DaemonSnapshot {
     pub ipv6_status: Ipv6EnforcementStatus,
     #[serde(default)]
     pub utun_status: UtunStatus,
+    #[serde(default)]
+    pub adblock: crate::adblock::AdBlockSnapshot,
 }
 
 pub struct RuntimeState {
@@ -641,6 +645,7 @@ impl RuntimeState {
             last_speedtest: self.last_speedtest.clone(),
             ipv6_status: self.ipv6_status.clone(),
             utun_status: self.utun_status.clone(),
+            adblock: crate::adblock::snapshot_global(100),
         }
     }
 }

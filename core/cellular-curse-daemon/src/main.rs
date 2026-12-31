@@ -1,5 +1,6 @@
 mod dashboard;
 
+use cellular_curse_core::adblock;
 use cellular_curse_core::antidpi::{
     parse_http_host, parse_tls_client_hello_sni, plan_antidpi_segments, tls_record_expected_len,
 };
@@ -209,6 +210,7 @@ async fn main() {
             eprintln!("[cellular-curse] initial config save failed ({}): {e}", config_path.display());
         }
     }
+    adblock::init_global_adblock(&cfg);
 
     let caps = darwin::probe_capabilities();
     if cfg.performance.anti_lockscreen_throttle {
@@ -251,6 +253,38 @@ async fn main() {
         caps: RwLock::new(caps.clone()),
         utun_handle: tokio::sync::Mutex::new(None),
     });
+    {
+        let ab_ctx = Arc::clone(&ctx);
+        tokio::spawn(async {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                adblock::global_adblock().flush_stats_to_disk(false);
+            }
+        });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            loop {
+                let cfg_snap = ab_ctx.config.read().await.clone();
+                if cfg_snap.adblock.enabled {
+                    match adblock::global_adblock().update_lists(&cfg_snap, false).await {
+                        Ok(total) => {
+                            let s = adblock::snapshot_global(0);
+                            println!(
+                                "[cellular-curse] adblock lists synced: {} deduped domains ({} KB)",
+                                total, s.estimated_memory_kb
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[cellular-curse] adblock sync skipped/error: {e}");
+                        }
+                    }
+                }
+                let hours = cfg_snap.adblock.auto_update_hours.clamp(1, 168);
+                tokio::time::sleep(Duration::from_secs(hours * 3600)).await;
+            }
+        });
+    }
 
     {
         let rt = apply_darwin_runtime_state(&cfg, &caps);
@@ -1708,6 +1742,24 @@ async fn relay_bidirectional(
         return Err("blocked metered update".to_string());
     }
     if !bypass
+        && cfg.adblock.enabled
+        && !target_host.is_empty()
+        && target_host.parse::<IpAddr>().is_err()
+    {
+        let utun_ip_str_ab = cfg.utun.tunnel_ip.trim();
+        let dev_label = if peer.ip().is_loopback() || client_ip == utun_ip_str_ab {
+            "iPhone".to_string()
+        } else {
+            client_ip.clone()
+        };
+        if let Some(hit) = adblock::check_and_record_global(&target_host, &dev_label, None) {
+            return Err(format!(
+                "blocked by DNS sinkhole ({:?}/{}) for {target_host}",
+                hit.category, hit.list_id
+            ));
+        }
+    }
+    if !bypass
         && cfg.dns.block_hardcoded_doh
         && dns::is_hardcoded_doh_domain_for_cfg(&target_host, &cfg.dns)
     {
@@ -2767,6 +2819,7 @@ async fn handle_api_client(
                 }
                 let _ = darwin::keep_awake_set(new_cfg.performance.anti_lockscreen_throttle);
                 *ctx.config.write().await = new_cfg.clone();
+                adblock::sync_global_adblock_config(&new_cfg);
 
                 let _ = dns::flush_dns_cache();
                 let caps = ctx.caps.read().await.clone();
@@ -3242,6 +3295,84 @@ async fn handle_api_client(
                 serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
             ),
         },
+        ("GET", "/api/adblock") => {
+            let snap = adblock::snapshot_global(adblock::MAX_RECENT_LOGS);
+            (
+                "200 OK",
+                "application/json; charset=utf-8",
+                serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
+            )
+        }
+        ("POST", "/api/adblock/toggle") => {
+            #[derive(Deserialize)]
+            struct ToggleReq {
+                enabled: bool,
+            }
+            match serde_json::from_str::<ToggleReq>(&body) {
+                Ok(req) => {
+                    let mut cfg = ctx.config.read().await.clone();
+                    cfg.adblock.enabled = req.enabled;
+                    if let Err(e) = cfg.save(&ctx.config_path) {
+                        eprintln!(
+                            "[cellular-curse] POST /api/adblock/toggle save failed ({}): {e}",
+                            ctx.config_path.display()
+                        );
+                    }
+                    *ctx.config.write().await = cfg.clone();
+                    adblock::global_adblock().set_enabled(req.enabled);
+                    let _ = dns::flush_dns_cache();
+                    ctx.state.write().await.push_log(
+                        "info",
+                        "dns",
+                        "api/adblock",
+                        if req.enabled {
+                            "تم تفعيل حجب الإعلانات والمتتبعات"
+                        } else {
+                            "تم إيقاف حجب الإعلانات والمتتبعات"
+                        },
+                        format!("enabled={} | تم مسح كاش DNS", req.enabled),
+                    );
+                    let snap = adblock::snapshot_global(100);
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
+                    )
+                }
+                Err(e) => (
+                    "400 Bad Request",
+                    "application/json",
+                    serde_json::json!({"error": e.to_string()}).to_string(),
+                ),
+            }
+        }
+        ("POST", "/api/adblock/reset") => {
+            adblock::reset_stats_global();
+            ctx.state.write().await.push_log(
+                "info",
+                "dns",
+                "api/adblock",
+                "تم تصفير إحصائيات وسجل حجب الإعلانات",
+                "تم مسح العدادات والسجل الحديث.",
+            );
+            (
+                "200 OK",
+                "application/json; charset=utf-8",
+                serde_json::to_string(&adblock::snapshot_global(100))
+                    .unwrap_or_else(|_| "{}".to_string()),
+            )
+        }
+        ("POST", "/api/adblock/update") => {
+            let cfg_snap = ctx.config.read().await.clone();
+            tokio::spawn(async move {
+                let _ = adblock::global_adblock().update_lists(&cfg_snap, true).await;
+            });
+            (
+                "200 OK",
+                "application/json; charset=utf-8",
+                r#"{"ok":true,"updating":true}"#.to_string(),
+            )
+        }
         ("POST", "/api/logs/clear") => {
             ctx.state.write().await.clear_logs();
             ("200 OK", "application/json", "{\"ok\":true}".to_string())

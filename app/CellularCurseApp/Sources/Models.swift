@@ -137,6 +137,7 @@ struct UtunStatus: Codable, Equatable {
     var hotspot_clients_learned: Int
     var ip_forwarding_disabled: Bool
     var panics_recovered: UInt64
+    var max_pkt_us_1m: UInt64
     var last_error: String
 
     init(
@@ -162,6 +163,7 @@ struct UtunStatus: Codable, Equatable {
         hotspot_clients_learned: Int = 0,
         ip_forwarding_disabled: Bool = false,
         panics_recovered: UInt64 = 0,
+        max_pkt_us_1m: UInt64 = 0,
         last_error: String = ""
     ) {
         self.active = active
@@ -186,6 +188,7 @@ struct UtunStatus: Codable, Equatable {
         self.hotspot_clients_learned = hotspot_clients_learned
         self.ip_forwarding_disabled = ip_forwarding_disabled
         self.panics_recovered = panics_recovered
+        self.max_pkt_us_1m = max_pkt_us_1m
         self.last_error = last_error
     }
 
@@ -213,6 +216,7 @@ struct UtunStatus: Codable, Equatable {
         hotspot_clients_learned = try c.decodeIfPresent(Int.self, forKey: .hotspot_clients_learned) ?? 0
         ip_forwarding_disabled = try c.decodeIfPresent(Bool.self, forKey: .ip_forwarding_disabled) ?? false
         panics_recovered = try c.decodeIfPresent(UInt64.self, forKey: .panics_recovered) ?? 0
+        max_pkt_us_1m = try c.decodeIfPresent(UInt64.self, forKey: .max_pkt_us_1m) ?? 0
         last_error = try c.decodeIfPresent(String.self, forKey: .last_error) ?? ""
     }
 }
@@ -264,6 +268,126 @@ struct UtunConfig: Codable, Equatable {
     }
 }
 
+struct AdBlockConfig: Codable, Equatable {
+    var enabled: Bool
+    var auto_update_hours: UInt64
+    var custom_blocklist: [String]
+    var custom_allowlist: [String]
+
+    init(
+        enabled: Bool = true,
+        auto_update_hours: UInt64 = 24,
+        custom_blocklist: [String] = [],
+        custom_allowlist: [String] = []
+    ) {
+        self.enabled = enabled
+        self.auto_update_hours = auto_update_hours
+        self.custom_blocklist = custom_blocklist
+        self.custom_allowlist = custom_allowlist
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        auto_update_hours = try c.decodeIfPresent(UInt64.self, forKey: .auto_update_hours) ?? 24
+        custom_blocklist = try c.decodeIfPresent([String].self, forKey: .custom_blocklist) ?? []
+        custom_allowlist = try c.decodeIfPresent([String].self, forKey: .custom_allowlist) ?? []
+    }
+}
+
+struct AdBlockDeviceStats: Codable, Identifiable {
+    var id: String { device }
+    var device: String
+    var mac: String
+    var ads_blocked: UInt64
+    var trackers_blocked: UInt64
+    var popups_threats_blocked: UInt64
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        device = try c.decodeIfPresent(String.self, forKey: .device) ?? ""
+        mac = try c.decodeIfPresent(String.self, forKey: .mac) ?? ""
+        ads_blocked = try c.decodeIfPresent(UInt64.self, forKey: .ads_blocked) ?? 0
+        trackers_blocked = try c.decodeIfPresent(UInt64.self, forKey: .trackers_blocked) ?? 0
+        popups_threats_blocked = try c.decodeIfPresent(UInt64.self, forKey: .popups_threats_blocked) ?? 0
+    }
+}
+
+struct AdBlockLogEntry: Codable, Identifiable {
+    var id: String { "\(ts_unix)-\(device)-\(domain)-\(list)" }
+    var ts_unix: UInt64
+    var device: String
+    var mac: String
+    var domain: String
+    var category: String
+    var list: String
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ts_unix = try c.decodeIfPresent(UInt64.self, forKey: .ts_unix) ?? 0
+        device = try c.decodeIfPresent(String.self, forKey: .device) ?? ""
+        mac = try c.decodeIfPresent(String.self, forKey: .mac) ?? ""
+        domain = try c.decodeIfPresent(String.self, forKey: .domain) ?? ""
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? "ads"
+        list = try c.decodeIfPresent(String.self, forKey: .list) ?? ""
+    }
+}
+
+struct AdBlockSnapshot: Codable {
+    var enabled: Bool
+    var ads_blocked: UInt64
+    var trackers_blocked: UInt64
+    var popups_threats_blocked: UInt64
+    var total_blocked: UInt64
+    var total_domains_loaded: Int
+    var estimated_memory_kb: Int
+    var last_updated_unix: UInt64
+    var updating: Bool
+    var per_device: [AdBlockDeviceStats]
+    var recent: [AdBlockLogEntry]
+
+    init(
+        enabled: Bool = true,
+        ads_blocked: UInt64 = 0,
+        trackers_blocked: UInt64 = 0,
+        popups_threats_blocked: UInt64 = 0,
+        total_blocked: UInt64 = 0,
+        total_domains_loaded: Int = 0,
+        estimated_memory_kb: Int = 0,
+        last_updated_unix: UInt64 = 0,
+        updating: Bool = false,
+        per_device: [AdBlockDeviceStats] = [],
+        recent: [AdBlockLogEntry] = []
+    ) {
+        self.enabled = enabled
+        self.ads_blocked = ads_blocked
+        self.trackers_blocked = trackers_blocked
+        self.popups_threats_blocked = popups_threats_blocked
+        self.total_blocked = total_blocked
+        self.total_domains_loaded = total_domains_loaded
+        self.estimated_memory_kb = estimated_memory_kb
+        self.last_updated_unix = last_updated_unix
+        self.updating = updating
+        self.per_device = per_device
+        self.recent = recent
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        ads_blocked = try c.decodeIfPresent(UInt64.self, forKey: .ads_blocked) ?? 0
+        trackers_blocked = try c.decodeIfPresent(UInt64.self, forKey: .trackers_blocked) ?? 0
+        popups_threats_blocked = try c.decodeIfPresent(UInt64.self, forKey: .popups_threats_blocked) ?? 0
+        total_blocked = try c.decodeIfPresent(UInt64.self, forKey: .total_blocked) ?? 0
+        total_domains_loaded = try c.decodeIfPresent(Int.self, forKey: .total_domains_loaded) ?? 0
+        estimated_memory_kb = try c.decodeIfPresent(Int.self, forKey: .estimated_memory_kb) ?? 0
+        last_updated_unix = try c.decodeIfPresent(UInt64.self, forKey: .last_updated_unix) ?? 0
+        updating = try c.decodeIfPresent(Bool.self, forKey: .updating) ?? false
+        per_device = try c.decodeIfPresent([AdBlockDeviceStats].self, forKey: .per_device) ?? []
+        recent = try c.decodeIfPresent([AdBlockLogEntry].self, forKey: .recent) ?? []
+    }
+}
+
 struct DaemonSnapshot: Codable {
     var version: String
     var uptime_secs: UInt64
@@ -285,6 +409,7 @@ struct DaemonSnapshot: Codable {
     var last_speedtest: SpeedTriggerReport?
     var ipv6_status: Ipv6EnforcementStatus
     var utun_status: UtunStatus
+    var adblock: AdBlockSnapshot
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -308,6 +433,7 @@ struct DaemonSnapshot: Codable {
         last_speedtest = try c.decodeIfPresent(SpeedTriggerReport.self, forKey: .last_speedtest)
         ipv6_status = try c.decodeIfPresent(Ipv6EnforcementStatus.self, forKey: .ipv6_status) ?? Ipv6EnforcementStatus()
         utun_status = try c.decodeIfPresent(UtunStatus.self, forKey: .utun_status) ?? UtunStatus()
+        adblock = try c.decodeIfPresent(AdBlockSnapshot.self, forKey: .adblock) ?? AdBlockSnapshot()
     }
 }
 
@@ -597,6 +723,7 @@ struct CellularCurseConfig: Codable, Equatable {
     var ipv6: Ipv6Config
     var performance: PerformanceConfig
     var dns: DnsConfig
+    var adblock: AdBlockConfig
     var utun: UtunConfig
     var ui: UiConfig
     var rules: [String: HostRule]
@@ -614,6 +741,7 @@ struct CellularCurseConfig: Codable, Equatable {
         ipv6 = try c.decode(Ipv6Config.self, forKey: .ipv6)
         performance = try c.decode(PerformanceConfig.self, forKey: .performance)
         dns = try c.decode(DnsConfig.self, forKey: .dns)
+        adblock = try c.decodeIfPresent(AdBlockConfig.self, forKey: .adblock) ?? AdBlockConfig()
         utun = try c.decodeIfPresent(UtunConfig.self, forKey: .utun) ?? UtunConfig()
         ui = try c.decode(UiConfig.self, forKey: .ui)
         rules = try c.decodeIfPresent([String: HostRule].self, forKey: .rules) ?? [:]

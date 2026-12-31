@@ -1260,3 +1260,25 @@ pub fn raise_jetsam_limit() -> i32 {
 pub fn process_rss_kb() -> u64 {
     ffi::process_rss_kb()
 }
+
+#[cfg(unix)]
+extern "C" {
+    fn np_poll_read_fds(fds: *const i32, count: usize, timeout_ms: i32) -> i32;
+}
+
+/// Event-driven readiness wait on a slice of file descriptors (utun, BPF, UDP/TCP sockets).
+/// Returns >0 when at least one fd is readable, 0 on timeout, <0 on error/EINTR.
+pub fn poll_read_fds(fds: &[i32], timeout_ms: i32) -> i32 {
+    #[cfg(unix)]
+    {
+        if fds.is_empty() {
+            return 0;
+        }
+        unsafe { np_poll_read_fds(fds.as_ptr(), fds.len(), timeout_ms) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fds, timeout_ms);
+        0
+    }
+}

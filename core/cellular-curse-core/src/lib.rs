@@ -1,3 +1,4 @@
+pub mod adblock;
 pub mod antidpi;
 pub mod config;
 pub mod darwin;

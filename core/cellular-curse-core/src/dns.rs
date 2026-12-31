@@ -214,6 +214,42 @@ pub fn build_a_record_response_ttl(query: &[u8], ip: Ipv4Addr, ttl_secs: u32) ->
     Some(resp)
 }
 
+pub fn build_aaaa_record_response_ttl(query: &[u8], ip: Ipv6Addr, ttl_secs: u32) -> Option<Vec<u8>> {
+    let q_end = find_question_end(query)?;
+    let mut resp = Vec::with_capacity(q_end + 28);
+    resp.extend_from_slice(&query[..q_end]);
+    resp[2] = (query[2] & 0x01) | 0x80;
+    resp[3] = 0x80;
+    resp[4] = 0;
+    resp[5] = 1;
+    resp[6] = 0;
+    resp[7] = 1;
+    resp[8..12].fill(0);
+    let ttl_b = ttl_secs.to_be_bytes();
+    resp.extend_from_slice(&[
+        0xC0, 0x0C, // Name pointer to offset 12
+        0x00, 0x1C, // Type AAAA (28)
+        0x00, 0x01, // Class IN
+        ttl_b[0], ttl_b[1], ttl_b[2], ttl_b[3],
+        0x00, 0x10, // RDLENGTH 16
+    ]);
+    resp.extend_from_slice(&ip.octets());
+    Some(resp)
+}
+
+/// Builds an instant zero-IP / empty-NOERROR / NXDOMAIN block reply for an ad/tracker/popup domain
+/// so Safari & Chrome fail immediately (<1ms) with zero connection hang or DNS suffix retries.
+pub fn build_adblock_dns_response(query: &[u8], qtype: u16) -> Vec<u8> {
+    match qtype {
+        1 => build_a_record_response_ttl(query, Ipv4Addr::UNSPECIFIED, 30)
+            .unwrap_or_else(|| build_nxdomain_response(query)),
+        28 => build_aaaa_record_response_ttl(query, Ipv6Addr::UNSPECIFIED, 30)
+            .unwrap_or_else(|| build_nxdomain_response(query)),
+        64 | 65 => build_empty_noerror_response(query),
+        _ => build_nxdomain_response(query),
+    }
+}
+
 fn build_a_record_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
     build_a_record_response_ttl(query, ip, 60)
 }
@@ -730,6 +766,20 @@ pub async fn run_smart_dns_server(
                 return;
             }
 
+            // Built-in Ad, Tracker & Pop-up/Threat blocking BEFORE cache & upstream
+            if cfg_now.adblock.enabled {
+                let dev_label = if peer.ip().is_loopback() {
+                    "iPhone".to_string()
+                } else {
+                    peer.ip().to_string()
+                };
+                if crate::adblock::check_and_record_global(&q.qname, &dev_label, None).is_some() {
+                    let resp = build_adblock_dns_response(&query, q.qtype);
+                    let _ = sock_clone.send_to(&resp, peer).await;
+                    return;
+                }
+            }
+
             if cfg_now.dns.block_hardcoded_doh && is_hardcoded_doh_domain_for_cfg(&q.qname, &cfg_now.dns) {
                 let resp = build_nxdomain_response(&query);
                 let _ = sock_clone.send_to(&resp, peer).await;
@@ -918,7 +968,7 @@ async fn forward_udp(query: &[u8], upstream: &str) -> Option<Vec<u8>> {
 }
 
 
-fn build_dns_query(host: &str, qtype: u16) -> Option<Vec<u8>> {
+pub fn build_dns_query(host: &str, qtype: u16) -> Option<Vec<u8>> {
     let clean = host.trim().trim_end_matches('.');
     if clean.is_empty() || clean.len() > 253 {
         return None;

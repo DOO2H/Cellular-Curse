@@ -150,6 +150,76 @@ struct ContentView: View {
                             .foregroundColor(.secondary)
                     }
 
+                    Section("حجب الإعلانات والمتتبعات والنوافذ المنبثقة") {
+                        Toggle(
+                            "تفعيل حجب الإعلانات والمتتبعات",
+                            isOn: Binding(
+                                get: { snap.adblock.enabled },
+                                set: { newVal in
+                                    Task { await client.toggleAdBlock(newVal) }
+                                }
+                            )
+                        )
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            kpiCard("إعلانات محجوبة", "\(snap.adblock.ads_blocked)", "Ads")
+                            kpiCard("متتبعات محجوبة", "\(snap.adblock.trackers_blocked)", "Trackers")
+                            kpiCard("نوافذ منبثقة / تهديدات", "\(snap.adblock.popups_threats_blocked)", "Pop-Ups")
+                            kpiCard(
+                                "قوائم الحجب",
+                                "\(snap.adblock.total_domains_loaded)",
+                                "\(snap.adblock.estimated_memory_kb >= 1024 ? String(format: "%.1f MB", Double(snap.adblock.estimated_memory_kb) / 1024.0) : "\(snap.adblock.estimated_memory_kb) KB") • Lat \(snap.utun_status.max_pkt_us_1m)µs"
+                            )
+                        }
+                        .padding(.vertical, 2)
+
+                        if !snap.adblock.per_device.isEmpty {
+                            ForEach(snap.adblock.per_device) { d in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(d.device).font(.caption.monospaced().bold())
+                                        if !d.mac.isEmpty {
+                                            Text(d.mac).font(.caption2.monospaced()).foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text("إعلانات \(d.ads_blocked) • متتبعات \(d.trackers_blocked) • منبثقة \(d.popups_threats_blocked)")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+
+                        if !snap.adblock.recent.isEmpty {
+                            DisclosureGroup("السجل الحديث للمحجوب (\(snap.adblock.recent.count))") {
+                                ForEach(snap.adblock.recent.prefix(40)) { item in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.domain).font(.caption.monospaced())
+                                            Text("\(item.device) • \(item.list)").font(.caption2).foregroundColor(.secondary)
+                                        }
+                                        Spacer()
+                                        statusPill(
+                                            text: item.category == "trackers" ? "متتبع" : (item.category == "popups_threats" ? "منبثقة" : "إعلان"),
+                                            color: item.category == "trackers" ? .blue : (item.category == "popups_threats" ? .orange : .red)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        HStack {
+                            Button("تحديث القوائم") {
+                                Task { await client.updateAdBlockLists() }
+                            }
+                            .buttonStyle(.bordered)
+                            Spacer()
+                            Button("تصفير الإحصائيات", role: .destructive) {
+                                Task { await client.resetAdBlockStats() }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
                     Section("البوابات والمنافذ الحية (Gateways)") {
                         ForEach(snap.gateways) { gw in
                             VStack(alignment: .leading, spacing: 4) {
