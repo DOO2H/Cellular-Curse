@@ -1541,3 +1541,32 @@ int32_t np_interface_mac(const char *ifname, uint8_t mac_out[6]) {
     return 0;
 #endif
 }
+
+int32_t np_bind_udp_reuse_v4(uint32_t ipv4_be, uint16_t port, int32_t *err_out) {
+    if (err_out != NULL) *err_out = 0;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        if (err_out != NULL) *err_out = errno;
+        return -1;
+    }
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = ipv4_be;
+    sin.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+        if (err_out != NULL) *err_out = errno;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}

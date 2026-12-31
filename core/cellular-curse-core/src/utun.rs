@@ -3,7 +3,7 @@ use crate::darwin;
 use crate::state::UtunStatus;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -413,6 +413,7 @@ fn restore_ip_forwarding(flag_path: &Option<String>, hotspot_if: &str, restore_c
 struct TunnelResourceGuard {
     fd: i32,
     bpf_fd: i32,
+    gw_dns_sink_fd: i32,
     ifname: String,
     hotspot_if: String,
     restore_clients_v6: bool,
@@ -427,6 +428,10 @@ impl Drop for TunnelResourceGuard {
             &self.hotspot_if,
             self.restore_clients_v6,
         );
+        if self.gw_dns_sink_fd >= 0 {
+            darwin::close_fd(self.gw_dns_sink_fd);
+            self.gw_dns_sink_fd = -1;
+        }
         if self.bpf_fd >= 0 {
             darwin::close_fd(self.bpf_fd);
             self.bpf_fd = -1;
@@ -683,6 +688,15 @@ pub fn start_utun_tunnel(
             (None, false)
         };
 
+    // Best-effort bind 172.20.10.1:53 (SO_REUSEADDR|SO_REUSEPORT) so XNU delivers unicast
+    // hotspot DNS to our sink socket instead of mDNSResponder on 0.0.0.0:53 (kills duplicate NXDOMAIN race).
+    let gw_dns_sink_fd = if hotspot_router_active {
+        hotspot_gw_ip
+            .and_then(|gw| darwin::bind_udp_reuse_v4(gw, 53).ok())
+            .unwrap_or(-1)
+    } else {
+        -1
+    };
     let flag_for_err = forwarding_flag_path.clone();
     let hs_if_for_err = hs_if_name.clone();
     let restore_v6_on_exit = !worker_block_clients_ipv6;
@@ -692,6 +706,7 @@ pub fn start_utun_tunnel(
             let guard = TunnelResourceGuard {
                 fd,
                 bpf_fd,
+                gw_dns_sink_fd,
                 ifname: worker_ifname,
                 hotspot_if: hs_if_name,
                 restore_clients_v6: restore_v6_on_exit,
@@ -701,6 +716,7 @@ pub fn start_utun_tunnel(
             run_utun_loop(
                 guard.fd,
                 guard.bpf_fd,
+                guard.gw_dns_sink_fd,
                 bpf_buflen,
                 hotspot_gw_ip,
                 hotspot_subnet,
@@ -731,6 +747,9 @@ pub fn start_utun_tunnel(
         })
         .map_err(|e| {
             restore_ip_forwarding(&flag_for_err, &hs_if_for_err, restore_v6_on_exit);
+            if gw_dns_sink_fd >= 0 {
+                darwin::close_fd(gw_dns_sink_fd);
+            }
             if bpf_fd >= 0 {
                 darwin::close_fd(bpf_fd);
             }
@@ -874,10 +893,16 @@ impl FakeIpPool {
         let h = qname.trim().trim_end_matches('.').to_ascii_lowercase();
         if h.is_empty()
             || !h.contains('.')
+            || h.parse::<Ipv4Addr>().is_ok()
+            || h.parse::<Ipv6Addr>().is_ok()
+            || h == "localhost"
+            || h == "wpad"
             || h.ends_with(".local")
+            || h.ends_with(".localhost")
             || h.ends_with(".arpa")
             || h.ends_with(".lan")
-            || h == "wpad"
+            || h.ends_with(".internal")
+            || h.ends_with(".localdomain")
         {
             return false;
         }
@@ -1494,6 +1519,17 @@ fn handle_ipv4_packet(
                         }
                         return;
                     }
+                    if q.qtype == 1 {
+                        if let Ok(lit_ip) = q.qname.trim().trim_end_matches('.').parse::<Ipv4Addr>() {
+                            if let Some(dns_reply) = crate::dns::build_a_record_response_ttl(payload, lit_ip, 60) {
+                                let resp_ip = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &dns_reply);
+                                if send_reply_ipv4(origin, utun_fd, bpf_fd, &resp_ip, metrics) {
+                                    metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                                }
+                                return;
+                            }
+                        }
+                    }
                     if hotspot_router_active
                         && q.qtype == 1
                         && FakeIpPool::should_use_fake_ip(&q.qname, bypass_domains)
@@ -1617,6 +1653,7 @@ fn handle_ipv4_packet(
 fn run_utun_loop(
     fd: i32,
     bpf_fd: i32,
+    gw_dns_sink_fd: i32,
     bpf_buflen: usize,
     hotspot_gw_ip: Option<Ipv4Addr>,
     hotspot_subnet: Option<Ipv4Subnet>,
@@ -1660,6 +1697,17 @@ fn run_utun_loop(
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut did_work = false;
+
+        // 0a. Drain best-effort 172.20.10.1:53 sink socket (if bound) so XNU does not deliver
+        // unicast hotspot DNS queries to mDNSResponder (prevents duplicate NXDOMAIN replies).
+        if gw_dns_sink_fd >= 0 {
+            for _ in 0..16 {
+                match darwin::bpf_read(gw_dns_sink_fd, &mut udp_rx_buf) {
+                    Ok(n) if n > 0 => {}
+                    _ => break,
+                }
+            }
+        }
 
         // 0. Unified BPF reader on bridge100: Hotspot ARP learning + Gateway DNS + Path-2 Client Router
         if bpf_fd >= 0 {
@@ -1769,6 +1817,23 @@ fn run_utun_loop(
                                                             // built-in mDNSResponder so ISP DNS poisoning/NXDOMAIN never wins,
                                                             // and steering TCP flows into SOCKS5 ATYP=0x03 (same DoT/DoH +
                                                             // Anti-DPI pipeline as HTTP proxy :10808, with zero manual proxy).
+                                                            if q.qtype == 1 {
+                                                                if let Ok(lit_ip) = q.qname.trim().trim_end_matches('.').parse::<Ipv4Addr>() {
+                                                                    if let Some(dns_reply) =
+                                                                        crate::dns::build_a_record_response_ttl(payload, lit_ip, 60)
+                                                                    {
+                                                                        let resp_ip = build_ipv4_udp_packet(
+                                                                            dst_ip, dst_port, src_ip, src_port, &dns_reply,
+                                                                        );
+                                                                        if send_reply_ipv4(origin, fd, bpf_fd, &resp_ip, metrics) {
+                                                                            metrics
+                                                                                .dns_intercepted
+                                                                                .fetch_add(1, Ordering::Relaxed);
+                                                                        }
+                                                                        continue;
+                                                                    }
+                                                                }
+                                                            }
                                                             if hotspot_router_active
                                                                 && q.qtype == 1
                                                                 && FakeIpPool::should_use_fake_ip(&q.qname, bypass_domains)
@@ -3159,6 +3224,105 @@ mod tests {
         // Phone / raw IPv4 path stays ATYP=0x01 (unchanged)
         let req_ip = build_socks5_connect_req(Ipv4Addr::new(1, 1, 1, 1), 443, None);
         assert_eq!(req_ip, vec![0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xbb]);
+    }
+
+
+    #[test]
+    fn fake_ip_rejects_ip_literals_and_accepts_pornhub_and_cdn() {
+        let bypass = vec!["dns.adguard-dns.com".to_string(), "push.apple.com".to_string()];
+        assert!(!FakeIpPool::should_use_fake_ip("172.20.10.1", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("172.20.10.1.", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("8.8.8.8", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("::1", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("2001:4860:4860::8888", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("1.10.20.172.in-addr.arpa", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("nas.home.arpa", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("ipad.local", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("router.lan", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("localhost", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("singlelabel", &bypass));
+        assert!(!FakeIpPool::should_use_fake_ip("dns.adguard-dns.com", &bypass));
+
+        assert!(FakeIpPool::should_use_fake_ip("pornhub.com", &bypass));
+        assert!(FakeIpPool::should_use_fake_ip("www.pornhub.com", &bypass));
+        assert!(FakeIpPool::should_use_fake_ip("di.phncdn.com", &bypass));
+    }
+
+    #[test]
+    fn udp_and_ipv4_checksums_match_rfc768_reference_vector() {
+        // Exact 45-byte odd-length DNS reply vector from bridge100 capture:
+        // src=172.20.10.1:53 -> dst=172.20.10.7:56346, id=29148, A? 172.20.10.1. -> 198.19.0.1 (TTL 30)
+        let mut dns = vec![
+            0x71, 0xdc, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            3, b'1', b'7', b'2', 2, b'2', b'0', 2, b'1', b'0', 1, b'1', 0,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        dns.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 30, 0x00, 0x04,
+            198, 19, 0, 1,
+        ]);
+        assert_eq!(dns.len(), 45);
+        let pkt = build_ipv4_udp_packet(
+            Ipv4Addr::new(172, 20, 10, 1),
+            53,
+            Ipv4Addr::new(172, 20, 10, 7),
+            56346,
+            &dns,
+        );
+        assert_eq!(internet_checksum(&pkt[..20]), 0);
+        let udp_csum = u16::from_be_bytes([pkt[26], pkt[27]]);
+        assert_eq!(udp_csum, 0xdd25);
+        let udp_len = (8 + dns.len()) as u16;
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&[172, 20, 10, 1, 172, 20, 10, 7, 0, 17]);
+        pseudo.extend_from_slice(&udp_len.to_be_bytes());
+        pseudo.extend_from_slice(&pkt[20..]);
+        assert_eq!(internet_checksum(&pseudo), 0);
+    }
+
+    #[test]
+    fn tcp_and_icmp_checksums_verify_to_zero() {
+        let tcp_pkt = build_ipv4_tcp_packet(
+            Ipv4Addr::new(198, 19, 0, 1),
+            443,
+            Ipv4Addr::new(172, 20, 10, 7),
+            54321,
+            1000,
+            2000,
+            0x18,
+            65535,
+            false,
+            b"hello-odd",
+        );
+        assert_eq!(internet_checksum(&tcp_pkt[..20]), 0);
+        let tcp_len = (tcp_pkt.len() - 20) as u16;
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&[198, 19, 0, 1, 172, 20, 10, 7, 0, 6]);
+        pseudo.extend_from_slice(&tcp_len.to_be_bytes());
+        pseudo.extend_from_slice(&tcp_pkt[20..]);
+        assert_eq!(internet_checksum(&pseudo), 0);
+
+        let icmp_req = [8u8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01, b'p', b'i', b'n', b'g', b'!'];
+        let reply = build_icmp_echo_reply(Ipv4Addr::new(198, 19, 0, 1), Ipv4Addr::new(172, 20, 10, 7), &icmp_req).unwrap();
+        assert_eq!(internet_checksum(&reply[..20]), 0);
+        assert_eq!(internet_checksum(&reply[20..]), 0);
+    }
+
+    #[test]
+    fn dns_usable_ip_response_rejects_nxdomain_and_zero_sinkhole() {
+        let query = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        let nx = crate::dns::build_nxdomain_response(&query);
+        assert!(!crate::dns::is_usable_dns_ip_response(&nx));
+
+        let sinkhole = crate::dns::build_a_record_response_ttl(&query, Ipv4Addr::UNSPECIFIED, 30).unwrap();
+        assert!(!crate::dns::is_usable_dns_ip_response(&sinkhole));
+
+        let valid = crate::dns::build_a_record_response_ttl(&query, Ipv4Addr::new(66, 254, 114, 41), 60).unwrap();
+        assert!(crate::dns::is_usable_dns_ip_response(&valid));
     }
 
 }

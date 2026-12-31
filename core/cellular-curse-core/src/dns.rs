@@ -937,6 +937,17 @@ fn parse_dns_ip_answers(resp: &[u8]) -> Vec<IpAddr> {
 
 /// Resolves a hostname directly against configured upstream DNS (DoT/DoH/UDP),
 /// bypassing OS mDNSResponder to prevent proxy/AdGuard deadlocks.
+/// Returns true iff a DNS response has RCODE=NOERROR (0) and at least one non-unspecified,
+/// non-loopback IP answer (filters out DNS-block sinkholes like 0.0.0.0 / :: / NXDOMAIN).
+pub fn is_usable_dns_ip_response(resp: &[u8]) -> bool {
+    if resp.len() < 12 || (resp[3] & 0x0F) != 0 {
+        return false;
+    }
+    parse_dns_ip_answers(resp)
+        .into_iter()
+        .any(|ip| !ip.is_unspecified() && !ip.is_loopback())
+}
+
 async fn resolve_qtype_cached(host: &str, qt: u16, dns_cfg: &DnsConfig) -> Vec<IpAddr> {
     let qname = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if qname.is_empty() {
@@ -956,10 +967,38 @@ async fn resolve_qtype_cached(host: &str, qt: u16, dns_cfg: &DnsConfig) -> Vec<I
     let Some(query) = build_dns_query(&qname, qt) else {
         return Vec::new();
     };
-    let resp = match forward_upstream(&query, dns_cfg).await {
-        Some(r) => Some(r),
-        None => forward_udp_pair(&query, dns_cfg).await,
-    };
+    let mut resp = forward_upstream(&query, dns_cfg).await;
+    if !resp.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
+        // Fallback if primary returned NXDOMAIN/0.0.0.0/block: try secondary DoT -> DoH -> Cloudflare DoT -> UDP
+        let mut fallback: Option<Vec<u8>> = None;
+        if !dns_cfg.dot_secondary.trim().is_empty() {
+            let r = forward_dot(&query, &dns_cfg.dot_secondary, &dns_cfg.dot_secondary_sni).await;
+            if r.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
+                fallback = r;
+            }
+        }
+        if fallback.is_none() && !dns_cfg.doh_url.trim().is_empty() {
+            let r = forward_doh(&query, &dns_cfg.doh_url, &dns_cfg.doh_sni).await;
+            if r.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
+                fallback = r;
+            }
+        }
+        if fallback.is_none() {
+            let r = forward_dot(&query, "1.1.1.1:853", "cloudflare-dns.com").await;
+            if r.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
+                fallback = r;
+            }
+        }
+        if fallback.is_none() && dns_cfg.fallback_to_udp {
+            let r = forward_udp_pair(&query, dns_cfg).await;
+            if r.as_deref().map(is_usable_dns_ip_response).unwrap_or(false) {
+                fallback = r;
+            }
+        }
+        if fallback.is_some() {
+            resp = fallback;
+        }
+    }
     let Some(r) = resp else {
         return Vec::new();
     };
