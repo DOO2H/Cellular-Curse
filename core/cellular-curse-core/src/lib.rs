@@ -9,4 +9,5 @@ pub mod pf;
 pub mod shaper;
 pub mod speedtest;
 pub mod state;
+pub mod tcp_stack;
 pub mod utun;

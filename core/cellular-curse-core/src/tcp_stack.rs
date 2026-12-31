@@ -1,0 +1,1020 @@
+//! RFC-compliant userspace TCP bridge powered by `smoltcp`.
+//!
+//! Replaces the stateless hand-rolled TCP bridge for hotspot clients (and optionally
+//! the iPhone's own utun path via config toggle) with a full TCP state machine:
+//! - RFC 7323 TCP Window Scaling (256–512 KB windows per flow)
+//! - Client ACK & advertised receive-window tracking
+//! - Retransmission buffer, fast retransmit, RTO recovery, and out-of-order reassembly
+//! - Congestion control (Cubic/Reno)
+//! - Full 1460-byte MSS on Ethernet/bridge100 (unless obfuscation MSS clamp is active)
+//! - 100% preservation of SOCKS5 0x80 client-IP tagging and ATYP=0x03 Fake-IP domain steering.
+
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp::{CongestionControl, Socket as SmolSocket, SocketBuffer, State as TcpState};
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpStream};
+use std::time::Instant;
+
+/// Maximum bytes pumped upstream -> smoltcp TX buffer per tick per flow.
+const MAX_DOWNSTREAM_PUMP_PER_TICK: usize = 262_144;
+/// Maximum bytes pumped smoltcp RX buffer -> upstream per tick per flow.
+const MAX_UPSTREAM_PUMP_PER_TICK: usize = 65_536;
+/// Idle timeout for established/closing flows before forced cleanup (seconds).
+pub const SMOLTCP_SESSION_IDLE_SECS: u64 = 90;
+
+/// Adaptive ring buffer sizes based on active TCP flow count.
+pub fn adaptive_tcp_buf_sizes(active_flows: usize) -> (usize, usize) {
+    if active_flows < 48 {
+        // High-throughput mode (PlayStation / iPad downloads): 512 KB TX, 128 KB RX
+        (512 * 1024, 128 * 1024)
+    } else {
+        // High-concurrency lean mode: 128 KB TX, 64 KB RX
+        (128 * 1024, 64 * 1024)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocksState {
+    Greeting,
+    AuthTag,
+    Connect,
+    Established,
+}
+
+/// Minimal in-memory L3 (IPv4) Device for a single per-flow smoltcp Interface.
+struct FlowDevice {
+    mtu: usize,
+    rx_queue: VecDeque<Vec<u8>>,
+    tx_queue: VecDeque<Vec<u8>>,
+}
+
+impl FlowDevice {
+    fn new(mtu: usize) -> Self {
+        Self {
+            mtu: mtu.clamp(576, 1500),
+            rx_queue: VecDeque::with_capacity(8),
+            tx_queue: VecDeque::with_capacity(32),
+        }
+    }
+}
+
+struct FlowRxToken(Vec<u8>);
+
+impl RxToken for FlowRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+struct FlowTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl<'a> TxToken for FlowTxToken<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let res = f(&mut buf);
+        self.0.push_back(buf);
+        res
+    }
+}
+
+impl Device for FlowDevice {
+    type RxToken<'a> = FlowRxToken where Self: 'a;
+    type TxToken<'a> = FlowTxToken<'a> where Self: 'a;
+
+    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let pkt = self.rx_queue.pop_front()?;
+        Some((FlowRxToken(pkt), FlowTxToken(&mut self.tx_queue)))
+    }
+
+    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(FlowTxToken(&mut self.tx_queue))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = self.mtu;
+        caps
+    }
+}
+
+/// Result of driving a single `SmolTcpFlow` tick.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriveOutcome {
+    pub did_work: bool,
+    pub dead: bool,
+    pub next_poll_ms: Option<u64>,
+}
+
+/// Per-flow RFC-compliant userspace TCP session bridging L3 IPv4 packets <-> upstream TcpStream.
+pub struct SmolTcpFlow<O: Copy> {
+    pub origin: O,
+    pub client_ip: Ipv4Addr,
+    pub client_port: u16,
+    pub remote_ip: Ipv4Addr,
+    pub remote_port: u16,
+    pub remote_domain: Option<String>,
+    pub stream: TcpStream,
+    socks_state: SocksState,
+    hs_buf: Vec<u8>,
+    to_upstream: Vec<u8>,
+    upstream_eof: bool,
+    client_fin_forwarded: bool,
+    device: FlowDevice,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    handle: SocketHandle,
+    epoch: Instant,
+    pub last_active: Instant,
+}
+
+impl<O: Copy> SmolTcpFlow<O> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        origin: O,
+        client_ip: Ipv4Addr,
+        client_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        remote_domain: Option<String>,
+        stream: TcpStream,
+        use_socks5: bool,
+        mtu: u16,
+        tx_buf_bytes: usize,
+        rx_buf_bytes: usize,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let epoch = Instant::now();
+        let now = SmolInstant::from_micros(0);
+        let mut device = FlowDevice::new(mtu as usize);
+
+        let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
+        cfg.random_seed = seed;
+        let mut iface = Interface::new(cfg, &mut device, now);
+        iface.set_any_ip(true);
+        let oct = remote_ip.octets();
+        let smol_remote = Ipv4Address::new(oct[0], oct[1], oct[2], oct[3]);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(smol_remote), 0));
+        });
+
+        let rx_buf = SocketBuffer::new(vec![0u8; rx_buf_bytes.max(16 * 1024)]);
+        let tx_buf = SocketBuffer::new(vec![0u8; tx_buf_bytes.max(32 * 1024)]);
+        let mut socket = SmolSocket::new(rx_buf, tx_buf);
+        socket.set_nagle_enabled(false);
+        socket.set_ack_delay(None);
+        socket.set_keep_alive(Some(SmolDuration::from_secs(30)));
+        socket.set_timeout(Some(SmolDuration::from_secs(60)));
+        socket.set_congestion_control(CongestionControl::Cubic);
+        socket
+            .listen((IpAddress::Ipv4(smol_remote), remote_port))
+            .map_err(|e| format!("smoltcp listen failed: {e:?}"))?;
+
+        let mut sockets = SocketSet::new(Vec::with_capacity(1));
+        let handle = sockets.add(socket);
+
+        Ok(Self {
+            origin,
+            client_ip,
+            client_port,
+            remote_ip,
+            remote_port,
+            remote_domain,
+            stream,
+            socks_state: if use_socks5 {
+                SocksState::Greeting
+            } else {
+                SocksState::Established
+            },
+            hs_buf: Vec::with_capacity(16),
+            to_upstream: Vec::new(),
+            upstream_eof: false,
+            client_fin_forwarded: false,
+            device,
+            iface,
+            sockets,
+            handle,
+            epoch,
+            last_active: epoch,
+        })
+    }
+
+    #[inline]
+    fn smol_now(&self) -> SmolInstant {
+        SmolInstant::from_micros(self.epoch.elapsed().as_micros() as i64)
+    }
+
+    /// Feed an inbound IPv4 TCP packet from the client into smoltcp and immediately
+    /// emit any outbound IPv4 replies (SYN-ACK, ACKs, fast retransmits, data).
+    pub fn ingest_ipv4(&mut self, ip_pkt: &[u8], mut emit: impl FnMut(&[u8])) -> bool {
+        self.last_active = Instant::now();
+        self.device.rx_queue.push_back(ip_pkt.to_vec());
+        let now = self.smol_now();
+        let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
+        let mut emitted = false;
+        while let Some(out) = self.device.tx_queue.pop_front() {
+            emit(&out);
+            emitted = true;
+        }
+        emitted
+    }
+
+    /// Drive SOCKS5 handshake, bidirectional data transfer, and smoltcp timers.
+    pub fn drive(&mut self, scratch: &mut [u8], mut emit: impl FnMut(&[u8])) -> DriveOutcome {
+        let mut out = DriveOutcome::default();
+
+        // 1. Drive SOCKS5 handshake if not yet Established
+        match self.socks_state {
+            SocksState::Greeting => {
+                let mut tmp = [0u8; 2];
+                let need = 2usize.saturating_sub(self.hs_buf.len());
+                if need > 0 {
+                    match self.stream.read(&mut tmp[..need]) {
+                        Ok(0) => {
+                            out.dead = true;
+                            return out;
+                        }
+                        Ok(n) => {
+                            out.did_work = true;
+                            self.hs_buf.extend_from_slice(&tmp[..n]);
+                        }
+                        Err(ref e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || e.kind() == ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            out.dead = true;
+                            return out;
+                        }
+                    }
+                }
+                if self.hs_buf.len() == 2 {
+                    if self.hs_buf[0] != 0x05 {
+                        out.dead = true;
+                        return out;
+                    }
+                    let method = self.hs_buf[1];
+                    self.hs_buf.clear();
+                    if method == 0x80 {
+                        let ip_str = self.client_ip.to_string();
+                        let ip_bytes = ip_str.as_bytes();
+                        let mut tag = Vec::with_capacity(2 + ip_bytes.len());
+                        tag.push(0x01);
+                        tag.push(ip_bytes.len() as u8);
+                        tag.extend_from_slice(ip_bytes);
+                        if self.stream.write_all(&tag).is_err() {
+                            out.dead = true;
+                            return out;
+                        }
+                        self.socks_state = SocksState::AuthTag;
+                        out.did_work = true;
+                    } else if method == 0x00 {
+                        if !self.send_socks5_connect() {
+                            out.dead = true;
+                            return out;
+                        }
+                        self.socks_state = SocksState::Connect;
+                        out.did_work = true;
+                    } else {
+                        out.dead = true;
+                        return out;
+                    }
+                }
+            }
+            SocksState::AuthTag => {
+                let mut tmp = [0u8; 2];
+                let need = 2usize.saturating_sub(self.hs_buf.len());
+                if need > 0 {
+                    match self.stream.read(&mut tmp[..need]) {
+                        Ok(0) => {
+                            out.dead = true;
+                            return out;
+                        }
+                        Ok(n) => {
+                            out.did_work = true;
+                            self.hs_buf.extend_from_slice(&tmp[..n]);
+                        }
+                        Err(ref e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || e.kind() == ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            out.dead = true;
+                            return out;
+                        }
+                    }
+                }
+                if self.hs_buf.len() == 2 {
+                    if self.hs_buf[0] != 0x01 || self.hs_buf[1] != 0x00 {
+                        out.dead = true;
+                        return out;
+                    }
+                    self.hs_buf.clear();
+                    if !self.send_socks5_connect() {
+                        out.dead = true;
+                        return out;
+                    }
+                    self.socks_state = SocksState::Connect;
+                    out.did_work = true;
+                }
+            }
+            SocksState::Connect => {
+                let mut tmp = [0u8; 64];
+                match self.stream.read(&mut tmp) {
+                    Ok(0) => {
+                        out.dead = true;
+                        return out;
+                    }
+                    Ok(n) => {
+                        out.did_work = true;
+                        self.hs_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(ref e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        out.dead = true;
+                        return out;
+                    }
+                }
+                if self.hs_buf.len() >= 4 {
+                    if self.hs_buf[0] != 0x05 || self.hs_buf[1] != 0x00 {
+                        out.dead = true;
+                        return out;
+                    }
+                    let needed = match self.hs_buf[3] {
+                        0x01 => 10,
+                        0x03 if self.hs_buf.len() >= 5 => 7 + self.hs_buf[4] as usize,
+                        0x04 => 22,
+                        _ => usize::MAX,
+                    };
+                    if self.hs_buf.len() >= needed {
+                        self.hs_buf.clear();
+                        self.socks_state = SocksState::Established;
+                        self.last_active = Instant::now();
+                        out.did_work = true;
+                    }
+                }
+            }
+            SocksState::Established => {}
+        }
+
+        // 2. If Established, pump data bidirectionally
+        if self.socks_state == SocksState::Established {
+            // 2a. Flush any buffered client->upstream bytes first
+            if !self.to_upstream.is_empty() {
+                match self.stream.write(&self.to_upstream) {
+                    Ok(0) => {
+                        out.dead = true;
+                        return out;
+                    }
+                    Ok(n) => {
+                        self.to_upstream.drain(..n);
+                        self.last_active = Instant::now();
+                        out.did_work = true;
+                    }
+                    Err(ref e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        out.dead = true;
+                        return out;
+                    }
+                }
+            }
+
+            // 2b. Pull from smoltcp RX buffer -> upstream TcpStream
+            if self.to_upstream.is_empty() {
+                let mut pumped_up = 0usize;
+                while pumped_up < MAX_UPSTREAM_PUMP_PER_TICK {
+                    let socket = self.sockets.get_mut::<SmolSocket>(self.handle);
+                    if !socket.can_recv() {
+                        break;
+                    }
+                    let mut pulled = 0usize;
+                    let recv_res = socket.recv(|data| {
+                        let take = data.len().min(scratch.len()).min(MAX_UPSTREAM_PUMP_PER_TICK - pumped_up);
+                        scratch[..take].copy_from_slice(&data[..take]);
+                        pulled = take;
+                        (take, ())
+                    });
+                    if recv_res.is_err() || pulled == 0 {
+                        break;
+                    }
+                    pumped_up += pulled;
+                    self.last_active = Instant::now();
+                    out.did_work = true;
+                    match self.stream.write(&scratch[..pulled]) {
+                        Ok(0) => {
+                            out.dead = true;
+                            return out;
+                        }
+                        Ok(n) if n < pulled => {
+                            self.to_upstream.extend_from_slice(&scratch[n..pulled]);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(ref e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || e.kind() == ErrorKind::Interrupted =>
+                        {
+                            self.to_upstream.extend_from_slice(&scratch[..pulled]);
+                            break;
+                        }
+                        Err(_) => {
+                            out.dead = true;
+                            return out;
+                        }
+                    }
+                }
+            }
+
+            // 2c. If client sent FIN and we drained all RX bytes, half-close upstream write
+            {
+                let socket = self.sockets.get::<SmolSocket>(self.handle);
+                if !self.client_fin_forwarded
+                    && self.to_upstream.is_empty()
+                    && !socket.can_recv()
+                    && matches!(
+                        socket.state(),
+                        TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::TimeWait | TcpState::Closed
+                    )
+                {
+                    let _ = self.stream.shutdown(Shutdown::Write);
+                    self.client_fin_forwarded = true;
+                }
+            }
+
+            // 2d. Pull from upstream TcpStream -> smoltcp TX buffer (up to free window!)
+            if !self.upstream_eof {
+                let mut pumped_dn = 0usize;
+                while pumped_dn < MAX_DOWNSTREAM_PUMP_PER_TICK {
+                    let free_space = {
+                        let socket = self.sockets.get::<SmolSocket>(self.handle);
+                        if !socket.can_send() {
+                            0
+                        } else {
+                            socket.send_capacity().saturating_sub(socket.send_queue())
+                        }
+                    };
+                    if free_space == 0 {
+                        break;
+                    }
+                    let want = free_space
+                        .min(scratch.len())
+                        .min(MAX_DOWNSTREAM_PUMP_PER_TICK - pumped_dn);
+                    match self.stream.read(&mut scratch[..want]) {
+                        Ok(0) => {
+                            self.upstream_eof = true;
+                            let socket = self.sockets.get_mut::<SmolSocket>(self.handle);
+                            socket.close();
+                            out.did_work = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            let socket = self.sockets.get_mut::<SmolSocket>(self.handle);
+                            let _ = socket.send_slice(&scratch[..n]);
+                            pumped_dn += n;
+                            self.last_active = Instant::now();
+                            out.did_work = true;
+                        }
+                        Err(ref e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || e.kind() == ErrorKind::Interrupted =>
+                        {
+                            break;
+                        }
+                        Err(_) => {
+                            self.upstream_eof = true;
+                            let socket = self.sockets.get_mut::<SmolSocket>(self.handle);
+                            socket.abort();
+                            out.did_work = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Poll smoltcp (emits data segments, ACKs, retransmissions, FIN/RST)
+        let now = self.smol_now();
+        let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
+        while let Some(pkt) = self.device.tx_queue.pop_front() {
+            emit(&pkt);
+            out.did_work = true;
+        }
+
+        // 4. Compute next timer delay & check termination
+        let state = self.sockets.get::<SmolSocket>(self.handle).state();
+        if state == TcpState::Closed
+            || (state == TcpState::TimeWait && self.device.tx_queue.is_empty())
+            || self.last_active.elapsed().as_secs() > SMOLTCP_SESSION_IDLE_SECS
+        {
+            out.dead = true;
+        } else if let Some(delay) = self.iface.poll_delay(now, &self.sockets) {
+            out.next_poll_ms = Some(delay.total_millis());
+        }
+
+        out
+    }
+
+    pub fn is_established(&self) -> bool {
+        self.socks_state == SocksState::Established
+    }
+
+    pub fn abort_and_drain(&mut self, mut emit: impl FnMut(&[u8])) {
+        let socket = self.sockets.get_mut::<SmolSocket>(self.handle);
+        socket.abort();
+        let now = self.smol_now();
+        let _ = self.iface.poll(now, &mut self.device, &mut self.sockets);
+        while let Some(pkt) = self.device.tx_queue.pop_front() {
+            emit(&pkt);
+        }
+    }
+
+    fn send_socks5_connect(&mut self) -> bool {
+        let req = build_socks5_connect_req_inner(
+            self.remote_ip,
+            self.remote_port,
+            self.remote_domain.as_deref(),
+        );
+        self.stream.write_all(&req).is_ok()
+    }
+}
+
+fn build_socks5_connect_req_inner(
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    remote_domain: Option<&str>,
+) -> Vec<u8> {
+    if let Some(dom) = remote_domain {
+        let trimmed = dom.trim().trim_end_matches('.');
+        if !trimmed.is_empty() && trimmed.len() <= 253 {
+            let bytes = trimmed.as_bytes();
+            let mut req = Vec::with_capacity(7 + bytes.len());
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, bytes.len() as u8]);
+            req.extend_from_slice(bytes);
+            req.extend_from_slice(&remote_port.to_be_bytes());
+            return req;
+        }
+    }
+    let o = remote_ip.octets();
+    let p = remote_port.to_be_bytes();
+    vec![0x05, 0x01, 0x00, 0x01, o[0], o[1], o[2], o[3], p[0], p[1]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    /// Helper: builds a real smoltcp client stack (simulating PlayStation / iPad)
+    /// that connects to `remote_ip:remote_port` and downloads `total_bytes` through
+    /// a simulated link with configurable packet loss and reordering.
+    struct SimClient {
+        device: FlowDevice,
+        iface: Interface,
+        sockets: SocketSet<'static>,
+        handle: SocketHandle,
+        epoch: Instant,
+    }
+
+    impl SimClient {
+        fn new(client_ip: Ipv4Addr, mtu: usize) -> Self {
+            let epoch = Instant::now();
+            let now = SmolInstant::from_micros(0);
+            let mut device = FlowDevice::new(mtu);
+            let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
+            cfg.random_seed = 0xCAFE_BABE;
+            let mut iface = Interface::new(cfg, &mut device, now);
+            let oct = client_ip.octets();
+            iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(IpCidr::new(
+                    IpAddress::Ipv4(Ipv4Address::new(oct[0], oct[1], oct[2], oct[3])),
+                    0,
+                ));
+            });
+            let rx_buf = SocketBuffer::new(vec![0u8; 512 * 1024]);
+            let tx_buf = SocketBuffer::new(vec![0u8; 128 * 1024]);
+            let mut sock = SmolSocket::new(rx_buf, tx_buf);
+            sock.set_nagle_enabled(false);
+            sock.set_ack_delay(None);
+            let mut sockets = SocketSet::new(Vec::with_capacity(1));
+            let handle = sockets.add(sock);
+            Self {
+                device,
+                iface,
+                sockets,
+                handle,
+                epoch,
+            }
+        }
+
+        fn now(&self) -> SmolInstant {
+            SmolInstant::from_micros(self.epoch.elapsed().as_micros() as i64)
+        }
+
+        fn connect(&mut self, remote_ip: Ipv4Addr, remote_port: u16, local_port: u16) {
+            let o = remote_ip.octets();
+            let sock = self.sockets.get_mut::<SmolSocket>(self.handle);
+            sock.connect(
+                self.iface.context(),
+                (IpAddress::Ipv4(Ipv4Address::new(o[0], o[1], o[2], o[3])), remote_port),
+                local_port,
+            )
+            .expect("client connect");
+        }
+    }
+
+    fn run_smoltcp_transfer(
+        total_bytes: usize,
+        drop_every_n: usize,
+        reorder_every_n: usize,
+    ) -> (usize, Duration, usize, usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+        let srv_addr = listener.local_addr().unwrap();
+        let server_thread = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let _ = conn.set_nodelay(true);
+            let chunk = vec![0x5Au8; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < total_bytes {
+                let n = (total_bytes - sent).min(chunk.len());
+                if conn.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                sent += n;
+            }
+            let _ = conn.shutdown(Shutdown::Write);
+        });
+
+        let upstream = TcpStream::connect(srv_addr).expect("connect server");
+        upstream.set_nodelay(true).unwrap();
+        upstream.set_nonblocking(true).unwrap();
+
+        let client_ip = Ipv4Addr::new(172, 20, 10, 2);
+        let remote_ip = Ipv4Addr::new(203, 0, 113, 10);
+        let remote_port = 80u16;
+        let client_port = 54321u16;
+
+        let mut flow = SmolTcpFlow::new(
+            (),
+            client_ip,
+            client_port,
+            remote_ip,
+            remote_port,
+            None,
+            upstream,
+            false, // direct loopback upstream (no SOCKS5 wrapper needed for pure TCP bench)
+            1500,
+            512 * 1024,
+            128 * 1024,
+            0x1234_5678,
+        )
+        .expect("SmolTcpFlow::new");
+
+        let mut client = SimClient::new(client_ip, 1500);
+        client.connect(remote_ip, remote_port, client_port);
+
+        let mut scratch = vec![0u8; 64 * 1024];
+        let mut received = 0usize;
+        let mut tx_pkts = 0usize;
+        let mut dropped_pkts = 0usize;
+        let mut delayed_pkt: Option<Vec<u8>> = None;
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(15);
+
+        while received < total_bytes && Instant::now() < deadline {
+            // Poll client -> packets to flow
+            let cnow = client.now();
+            let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+            let mut to_client: Vec<Vec<u8>> = Vec::new();
+            while let Some(pkt) = client.device.tx_queue.pop_front() {
+                flow.ingest_ipv4(&pkt, |reply| to_client.push(reply.to_vec()));
+            }
+
+            // Drive flow -> packets to client
+            let outcome = flow.drive(&mut scratch, |reply| to_client.push(reply.to_vec()));
+
+            // Deliver packets to client with optional induced loss & reordering
+            for pkt in to_client {
+                tx_pkts += 1;
+                // Only drop/reorder data packets (len > 40) after handshake so test measures bulk recovery
+                let is_data = pkt.len() > 44;
+                if drop_every_n > 0 && is_data && tx_pkts % drop_every_n == 0 {
+                    dropped_pkts += 1;
+                    continue;
+                }
+                if reorder_every_n > 0 && is_data && tx_pkts % reorder_every_n == 0 {
+                    if let Some(prev) = delayed_pkt.replace(pkt) {
+                        client.device.rx_queue.push_back(prev);
+                    }
+                    continue;
+                }
+                client.device.rx_queue.push_back(pkt);
+                if let Some(prev) = delayed_pkt.take() {
+                    client.device.rx_queue.push_back(prev);
+                }
+            }
+
+            // Drain client RX
+            let cnow = client.now();
+            let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+            let sock = client.sockets.get_mut::<SmolSocket>(client.handle);
+            while sock.can_recv() {
+                let _ = sock.recv(|data| {
+                    received += data.len();
+                    (data.len(), ())
+                });
+            }
+
+            if !outcome.did_work && client.device.tx_queue.is_empty() && client.device.rx_queue.is_empty() {
+                let sleep_ms = outcome.next_poll_ms.unwrap_or(2).min(5).max(1);
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+
+        let elapsed = start.elapsed();
+        let _ = server_thread.join();
+        (received, elapsed, tx_pkts, dropped_pkts)
+    }
+
+    #[test]
+    fn smoltcp_clean_transfer_high_throughput() {
+        let total = 8 * 1024 * 1024; // 8 MB
+        let (rx, elapsed, pkts, drops) = run_smoltcp_transfer(total, 0, 0);
+        let mb_s = (rx as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(0.0001);
+        println!(
+            "[BENCH smoltcp clean] {} bytes in {:?} => {:.1} MB/s ({} pkts, {} drops)",
+            rx, elapsed, mb_s, pkts, drops
+        );
+        assert_eq!(rx, total, "must transfer all 8 MB cleanly");
+        assert!(mb_s > 5.0, "expected >5 MB/s in debug/local bench, got {:.1}", mb_s);
+    }
+
+    #[test]
+    fn smoltcp_recovers_under_packet_loss_and_reordering() {
+        let total = 2 * 1024 * 1024; // 2 MB with 2% packet loss + 5% reordering
+        let (rx, elapsed, pkts, drops) = run_smoltcp_transfer(total, 50, 20);
+        let mb_s = (rx as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(0.0001);
+        println!(
+            "[BENCH smoltcp loss+reorder] {} bytes in {:?} => {:.1} MB/s ({} pkts, {} induced drops)",
+            rx, elapsed, mb_s, pkts, drops
+        );
+        assert_eq!(rx, total, "smoltcp must recover from 2% packet loss + 5% reordering without stalling");
+        assert!(drops > 10, "expected induced drops to actually trigger");
+    }
+
+    #[test]
+    fn adaptive_buf_sizes_scale_for_concurrency() {
+        assert_eq!(adaptive_tcp_buf_sizes(4), (512 * 1024, 128 * 1024));
+        assert_eq!(adaptive_tcp_buf_sizes(64), (128 * 1024, 64 * 1024));
+    }
+
+    /// Minimal faithful replica of the legacy stateless bridge's send behavior (8 segments/tick,
+    /// ignores client ACKs/window, no retransmit buffer) to measure before/after under induced loss.
+    fn run_legacy_stateless_under_loss(total_bytes: usize, drop_every_n: usize) -> (usize, Duration, bool) {
+        let client_ip = Ipv4Addr::new(172, 20, 10, 2);
+        let remote_ip = Ipv4Addr::new(203, 0, 113, 10);
+        let remote_port = 80u16;
+        let client_port = 54322u16;
+
+        let mut client = SimClient::new(client_ip, 1500);
+        client.connect(remote_ip, remote_port, client_port);
+
+        let mut server_seq: u32 = 0x1000_0000;
+        let mut client_ack: u32 = 0;
+        let mut established = false;
+        let mut sent_bytes = 0usize;
+        let mut received = 0usize;
+        let mut tx_pkts = 0usize;
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(600);
+        let payload = vec![0x5Au8; 1380];
+
+        while received < total_bytes && Instant::now() < deadline {
+            let cnow = client.now();
+            let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+            while let Some(pkt) = client.device.tx_queue.pop_front() {
+                if pkt.len() >= 40 && pkt[9] == 6 {
+                    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                    let flags = pkt[ihl + 13];
+                    let seq = u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+                    if (flags & 0x02) != 0 && !established {
+                        client_ack = seq.wrapping_add(1);
+                        let syn_ack = build_raw_ipv4_tcp(
+                            remote_ip, remote_port, client_ip, client_port,
+                            server_seq, client_ack, 0x12, 65535, &[],
+                        );
+                        server_seq = server_seq.wrapping_add(1);
+                        client.device.rx_queue.push_back(syn_ack);
+                        established = true;
+                    }
+                    // Legacy bridge ignores pure ACKs / dup-ACKs completely!
+                }
+            }
+
+            if established && sent_bytes < total_bytes {
+                // Legacy 8-segment/tick blind blast
+                for _ in 0..8 {
+                    if sent_bytes >= total_bytes {
+                        break;
+                    }
+                    let take = (total_bytes - sent_bytes).min(payload.len());
+                    let seg = build_raw_ipv4_tcp(
+                        remote_ip, remote_port, client_ip, client_port,
+                        server_seq, client_ack, 0x18, 65535, &payload[..take],
+                    );
+                    server_seq = server_seq.wrapping_add(take as u32);
+                    sent_bytes += take;
+                    tx_pkts += 1;
+                    if drop_every_n > 0 && tx_pkts % drop_every_n == 0 {
+                        continue; // dropped forever — legacy has no retransmit!
+                    }
+                    client.device.rx_queue.push_back(seg);
+                }
+            }
+
+            let cnow = client.now();
+            let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+            let sock = client.sockets.get_mut::<SmolSocket>(client.handle);
+            while sock.can_recv() {
+                let _ = sock.recv(|data| {
+                    received += data.len();
+                    (data.len(), ())
+                });
+            }
+            if sent_bytes >= total_bytes {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let stalled = received < total_bytes;
+        (received, start.elapsed(), stalled)
+    }
+
+    fn build_raw_ipv4_tcp(
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        win: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total_len = 40 + payload.len();
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[6] = 0x40;
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src_ip.octets());
+        pkt[16..20].copy_from_slice(&dst_ip.octets());
+        let ip_csum = ipv4_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        let t = &mut pkt[20..];
+        t[0..2].copy_from_slice(&src_port.to_be_bytes());
+        t[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        t[4..8].copy_from_slice(&seq.to_be_bytes());
+        t[8..12].copy_from_slice(&ack.to_be_bytes());
+        t[12] = 0x50;
+        t[13] = flags;
+        t[14..16].copy_from_slice(&win.to_be_bytes());
+        t[20..].copy_from_slice(payload);
+        let tcp_csum = tcp_checksum(src_ip, dst_ip, t);
+        t[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+        pkt
+    }
+
+    fn ipv4_checksum(hdr: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        for chunk in hdr.chunks(2) {
+            sum += u16::from_be_bytes([chunk[0], chunk.get(1).copied().unwrap_or(0)]) as u32;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        for chunk in src.octets().chunks(2) {
+            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        }
+        for chunk in dst.octets().chunks(2) {
+            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        }
+        sum += 6u32;
+        sum += tcp.len() as u32;
+        for chunk in tcp.chunks(2) {
+            sum += u16::from_be_bytes([chunk[0], chunk.get(1).copied().unwrap_or(0)]) as u32;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn benchmark_legacy_stalls_vs_smoltcp_completes_and_measures_latency() {
+        let total = 2 * 1024 * 1024;
+        // 1. Legacy stateless bridge under 2% loss: MUST stall after first dropped segment!
+        let (leg_rx, leg_elapsed, leg_stalled) = run_legacy_stateless_under_loss(total, 50);
+        println!(
+            "[BENCH legacy 2% loss] {}/{} bytes in {:?} (stalled={})",
+            leg_rx, total, leg_elapsed, leg_stalled
+        );
+        assert!(leg_stalled, "legacy stateless bridge stalls permanently on packet loss");
+
+        // 2. Measure per-packet processing latency of smoltcp ingest + drive (200 small ping-pong packets)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let echo_srv = thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let _ = c.set_nodelay(true);
+            let mut b = [0u8; 64];
+            while let Ok(n) = c.read(&mut b) {
+                if n == 0 { break; }
+                if c.write_all(&b[..n]).is_err() { break; }
+            }
+        });
+        let upstream = TcpStream::connect(srv_addr).unwrap();
+        upstream.set_nodelay(true).unwrap();
+        upstream.set_nonblocking(true).unwrap();
+
+        let client_ip = Ipv4Addr::new(172, 20, 10, 2);
+        let remote_ip = Ipv4Addr::new(203, 0, 113, 11);
+        let mut flow = SmolTcpFlow::new(
+            (), client_ip, 55000, remote_ip, 443, None, upstream, false, 1500, 256 * 1024, 64 * 1024, 0x9999,
+        ).unwrap();
+        let mut client = SimClient::new(client_ip, 1500);
+        client.connect(remote_ip, 443, 55000);
+        let mut scratch = vec![0u8; 8192];
+
+        // Complete 3-way handshake
+        for _ in 0..10 {
+            let cnow = client.now();
+            let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+            while let Some(p) = client.device.tx_queue.pop_front() {
+                flow.ingest_ipv4(&p, |r| client.device.rx_queue.push_back(r.to_vec()));
+            }
+            flow.drive(&mut scratch, |r| client.device.rx_queue.push_back(r.to_vec()));
+        }
+
+        let mut samples_us: Vec<u64> = Vec::with_capacity(200);
+        for i in 0..200u32 {
+            let msg = i.to_be_bytes();
+            {
+                let sock = client.sockets.get_mut::<SmolSocket>(client.handle);
+                let _ = sock.send_slice(&msg);
+            }
+            let cnow = client.now();
+            let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+            let t0 = Instant::now();
+            while let Some(p) = client.device.tx_queue.pop_front() {
+                flow.ingest_ipv4(&p, |r| client.device.rx_queue.push_back(r.to_vec()));
+            }
+            // Wait for echo reply through flow
+            let mut got = false;
+            for _ in 0..200 {
+                flow.drive(&mut scratch, |r| client.device.rx_queue.push_back(r.to_vec()));
+                let cnow = client.now();
+                let _ = client.iface.poll(cnow, &mut client.device, &mut client.sockets);
+                let sock = client.sockets.get_mut::<SmolSocket>(client.handle);
+                if sock.can_recv() {
+                    let _ = sock.recv(|d| { got = true; (d.len(), ()) });
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if got {
+                samples_us.push(t0.elapsed().as_micros() as u64);
+            }
+        }
+        drop(flow);
+        let _ = echo_srv.join();
+        samples_us.sort_unstable();
+        assert!(samples_us.len() >= 150, "expected >=150 echo samples");
+        let avg_us = samples_us.iter().sum::<u64>() as f64 / samples_us.len() as f64;
+        let p99_us = samples_us[(samples_us.len() * 99 / 100).min(samples_us.len() - 1)];
+        let max_us = *samples_us.last().unwrap();
+        println!(
+            "[BENCH smoltcp per-pkt latency (n={})] avg={:.1}us p99={}us max={}us",
+            samples_us.len(), avg_us, p99_us, max_us
+        );
+    }
+}

@@ -296,6 +296,8 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
         <div class="row"><label>تمرير UDP المرتبط بواجهة Uplink</label><input type="checkbox" id="utun_relay_udp"></div>
         <div class="row"><label>إسقاط حزم IPv6 داخل النفق</label><input type="checkbox" id="utun_drop_v6"></div>
         <div class="row"><label>راوتر الهوتسبوت بمساحة المستخدم (Path-2 على bridge100)<div class="sub">يُمرّر جميع أجهزة الهوتسبوت عبر المحرك الكامل (Anti-DPI/DNS/TTL/التشويش/الحدود) بدون pfctl مع استعادة آمنة لـ ip.forwarding</div></label><input type="checkbox" id="utun_hotspot_router"></div>
+        <div class="row"><label>محرك TCP الذكي للهوتسبوت (smoltcp — سرعة تحميل قصوى)<div class="sub">Window Scaling + إعادة إرسال ذكية + Cubic للـ PlayStation و iPad (عطّله للرجوع فوراً للجسر القديم)</div></label><input type="checkbox" id="utun_hotspot_smoltcp"></div>
+        <div class="row"><label>محرك TCP الذكي للآيفون (smoltcp — اختياري)<div class="sub">اختياري لمسار utun على الآيفون نفسه (مُعطّل افتراضياً لأن مسار الآيفون سريع أصلاً)</div></label><input type="checkbox" id="utun_iphone_smoltcp"></div>
         <div class="row"><label>إحصاءات النفق الحية</label><span class="mono sub" id="utunStats">—</span></div>
       </div>
 
@@ -457,7 +459,7 @@ function hydrateForm(cfg){
   document.getElementById('block_quic_udp443').checked=!!cfg.proxy.block_quic_udp443;
   document.getElementById('block_metered_updates').checked=!!cfg.proxy.block_metered_updates;
   document.getElementById('proxyPorts').textContent=`TP:${cfg.proxy.transparent_port} | HTTP:${cfg.proxy.http_proxy_port} | SOCKS5:${cfg.proxy.socks5_port} | DNS:${cfg.dns.listen_port}`;
-  const ut=cfg.utun||{enabled:false,tunnel_ip:'198.18.0.1',peer_ip:'198.18.0.2',mtu:1420,capture_default_route:false,intercept_dns:true,relay_udp:true,drop_ipv6_in_tunnel:false,hotspot_router_enabled:true};
+  const ut=cfg.utun||{enabled:false,tunnel_ip:'198.18.0.1',peer_ip:'198.18.0.2',mtu:1420,capture_default_route:false,intercept_dns:true,relay_udp:true,drop_ipv6_in_tunnel:false,hotspot_router_enabled:true,hotspot_smoltcp_enabled:true,utun_smoltcp_enabled:false};
   document.getElementById('utun_enabled').checked=!!ut.enabled;
   document.getElementById('utun_ip').value=ut.tunnel_ip||'198.18.0.1';
   document.getElementById('utun_peer').value=ut.peer_ip||'198.18.0.2';
@@ -467,6 +469,8 @@ function hydrateForm(cfg){
   document.getElementById('utun_relay_udp').checked=!!ut.relay_udp;
   document.getElementById('utun_drop_v6').checked=!!ut.drop_ipv6_in_tunnel;
   document.getElementById('utun_hotspot_router').checked=ut.hotspot_router_enabled!==false;
+  document.getElementById('utun_hotspot_smoltcp').checked=ut.hotspot_smoltcp_enabled!==false;
+  document.getElementById('utun_iphone_smoltcp').checked=!!ut.utun_smoltcp_enabled;
   document.getElementById('dpi_iphone').checked=!!cfg.antidpi.enabled_iphone;
   document.getElementById('dpi_clients').checked=!!cfg.antidpi.enabled_clients;
   document.getElementById('dpi_mode').value=cfg.antidpi.mode;
@@ -758,7 +762,9 @@ async function applyConfig(){
     intercept_dns:document.getElementById('utun_intercept_dns').checked,
     relay_udp:document.getElementById('utun_relay_udp').checked,
     drop_ipv6_in_tunnel:document.getElementById('utun_drop_v6').checked,
-    hotspot_router_enabled:document.getElementById('utun_hotspot_router').checked
+    hotspot_router_enabled:document.getElementById('utun_hotspot_router').checked,
+    hotspot_smoltcp_enabled:document.getElementById('utun_hotspot_smoltcp').checked,
+    utun_smoltcp_enabled:document.getElementById('utun_iphone_smoltcp').checked
   };
   currentCfg.antidpi.enabled_iphone=document.getElementById('dpi_iphone').checked;
   currentCfg.antidpi.enabled_clients=document.getElementById('dpi_clients').checked;

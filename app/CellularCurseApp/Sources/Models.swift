@@ -231,6 +231,8 @@ struct UtunConfig: Codable, Equatable {
     var relay_udp: Bool
     var drop_ipv6_in_tunnel: Bool
     var hotspot_router_enabled: Bool
+    var hotspot_smoltcp_enabled: Bool
+    var utun_smoltcp_enabled: Bool
 
     init(
         enabled: Bool = false,
@@ -241,7 +243,9 @@ struct UtunConfig: Codable, Equatable {
         intercept_dns: Bool = true,
         relay_udp: Bool = true,
         drop_ipv6_in_tunnel: Bool = false,
-        hotspot_router_enabled: Bool = true
+        hotspot_router_enabled: Bool = true,
+        hotspot_smoltcp_enabled: Bool = true,
+        utun_smoltcp_enabled: Bool = false
     ) {
         self.enabled = enabled
         self.tunnel_ip = tunnel_ip
@@ -252,6 +256,8 @@ struct UtunConfig: Codable, Equatable {
         self.relay_udp = relay_udp
         self.drop_ipv6_in_tunnel = drop_ipv6_in_tunnel
         self.hotspot_router_enabled = hotspot_router_enabled
+        self.hotspot_smoltcp_enabled = hotspot_smoltcp_enabled
+        self.utun_smoltcp_enabled = utun_smoltcp_enabled
     }
 
     init(from decoder: Decoder) throws {
@@ -265,6 +271,8 @@ struct UtunConfig: Codable, Equatable {
         relay_udp = try c.decodeIfPresent(Bool.self, forKey: .relay_udp) ?? true
         drop_ipv6_in_tunnel = try c.decodeIfPresent(Bool.self, forKey: .drop_ipv6_in_tunnel) ?? false
         hotspot_router_enabled = try c.decodeIfPresent(Bool.self, forKey: .hotspot_router_enabled) ?? true
+        hotspot_smoltcp_enabled = try c.decodeIfPresent(Bool.self, forKey: .hotspot_smoltcp_enabled) ?? true
+        utun_smoltcp_enabled = try c.decodeIfPresent(Bool.self, forKey: .utun_smoltcp_enabled) ?? false
     }
 }
 

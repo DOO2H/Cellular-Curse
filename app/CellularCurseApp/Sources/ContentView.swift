@@ -676,6 +676,8 @@ struct ContentView: View {
                         Toggle("تمرير UDP عبر واجهة Uplink", isOn: cfgBinding.utun.relay_udp)
                         Toggle("إسقاط IPv6 داخل النفق", isOn: cfgBinding.utun.drop_ipv6_in_tunnel)
                         Toggle("راوتر الهوتسبوت بمساحة المستخدم (Path-2)", isOn: cfgBinding.utun.hotspot_router_enabled)
+                        Toggle("محرك TCP الذكي للهوتسبوت (smoltcp)", isOn: cfgBinding.utun.hotspot_smoltcp_enabled)
+                        Toggle("محرك TCP الذكي للآيفون (اختياري)", isOn: cfgBinding.utun.utun_smoltcp_enabled)
                         HStack {
                             Text("عنوان النفق")
                             Spacer()

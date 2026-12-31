@@ -1,6 +1,7 @@
 use crate::config::{detect_jbroot, CellularCurseConfig, UtunConfig};
 use crate::darwin;
 use crate::state::UtunStatus;
+use crate::tcp_stack::{adaptive_tcp_buf_sizes, SmolTcpFlow};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
@@ -89,6 +90,7 @@ pub struct UtunMetrics {
     pub ipv6_dropped: AtomicU64,
     pub udp_sessions: AtomicUsize,
     pub tcp_sessions: AtomicUsize,
+    pub smoltcp_sessions: AtomicUsize,
     pub hotspot_router_active: AtomicBool,
     pub hotspot_packets_rx: AtomicU64,
     pub hotspot_packets_tx: AtomicU64,
@@ -132,6 +134,7 @@ impl UtunMetrics {
             ipv6_dropped: self.ipv6_dropped.load(Ordering::Relaxed),
             udp_sessions: self.udp_sessions.load(Ordering::Relaxed),
             tcp_sessions: self.tcp_sessions.load(Ordering::Relaxed),
+            smoltcp_sessions: self.smoltcp_sessions.load(Ordering::Relaxed),
             hotspot_router_active: self.hotspot_router_active.load(Ordering::Relaxed),
             hotspot_packets_rx: self.hotspot_packets_rx.load(Ordering::Relaxed),
             hotspot_packets_tx: self.hotspot_packets_tx.load(Ordering::Relaxed),
@@ -167,6 +170,8 @@ pub struct UtunFingerprint {
     pub hotspot_iface: String,
     pub hotspot_cidr: String,
     pub hotspot_router_enabled: bool,
+    pub hotspot_smoltcp_enabled: bool,
+    pub utun_smoltcp_enabled: bool,
     pub hotspot_sni_proxy_enabled: bool,
     pub hotspot_sni_domains: Vec<String>,
     pub bypass_domains: Vec<String>,
@@ -205,6 +210,8 @@ impl UtunFingerprint {
             hotspot_iface: hs_if,
             hotspot_cidr: hs_cidr,
             hotspot_router_enabled: cfg.utun.hotspot_router_enabled,
+            hotspot_smoltcp_enabled: cfg.utun.hotspot_smoltcp_enabled,
+            utun_smoltcp_enabled: cfg.utun.utun_smoltcp_enabled,
             hotspot_sni_proxy_enabled: cfg.proxy.hotspot_sni_proxy_enabled,
             hotspot_sni_domains: cfg.proxy.hotspot_sni_domains.clone(),
             bypass_domains: cfg.bypass_domains.clone(),
@@ -273,6 +280,17 @@ pub fn compute_effective_mss(utun_mtu: u16, obf: &crate::obfuscation::Obfuscatio
         mss = mss.min(obf_mss);
     }
     mss.clamp(536, 1460)
+}
+
+/// Compute Ethernet MTU for hotspot bridge100 TCP flows:
+/// full 1500 MTU (1460 MSS) when no obfuscation MSS clamp is configured.
+pub fn compute_hotspot_mtu(obf: &crate::obfuscation::ObfuscationConfig) -> u16 {
+    if obf.enabled && obf.tcp_mss_clamp > 0 {
+        let obf_mss = crate::obfuscation::recommended_mss(obf.tcp_mss_clamp, false) as u16;
+        obf_mss.saturating_add(40).clamp(576, 1500)
+    } else {
+        1500
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -749,6 +767,7 @@ pub fn start_utun_tunnel(
     let worker_bypass_domains = cfg.bypass_domains.clone();
 
     let worker_effective_mss = compute_effective_mss(cfg.utun.mtu, &cfg.obfuscation);
+    let worker_hotspot_mtu = compute_hotspot_mtu(&cfg.obfuscation);
     let worker_client_isolation = cfg.proxy.client_isolation;
     let worker_clients_ttl = if cfg.ttl.custom_clients_ttl_enabled {
         Some(cfg.ttl.clients_ttl)
@@ -868,6 +887,7 @@ pub fn start_utun_tunnel(
                 worker_block_quic,
                 worker_client_isolation,
                 worker_effective_mss,
+                worker_hotspot_mtu,
                 worker_iphone_ttl,
                 worker_clients_ttl,
                 worker_hotspot_sni_enabled,
@@ -1353,6 +1373,10 @@ fn open_tcp_bridge_stream(
         if let Ok(mut stream) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100)) {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_nonblocking(true);
+            #[cfg(unix)]
+            {
+                let _ = darwin::set_socket_buffers(stream.as_raw_fd(), 2_097_152, 2_097_152);
+            }
             // Offer local client-tag auth (0x80) to preserve real hotspot/iPhone src_ip, plus no-auth (0x00)
             let _ = stream.write_all(&[0x05, 0x02, 0x80, 0x00]);
             return Some((stream, true));
@@ -1426,8 +1450,20 @@ fn send_reply_ipv4(
             if bpf_fd < 0 {
                 return false;
             }
-            let eth = build_eth_ipv4_frame(client_mac, gw_mac, ip_pkt);
-            if darwin::bpf_write(bpf_fd, &eth).is_ok() {
+            let frame_len = 14 + ip_pkt.len();
+            let ok = if frame_len <= 1536 {
+                let mut stack_eth = [0u8; 1536];
+                stack_eth[0..6].copy_from_slice(&client_mac);
+                stack_eth[6..12].copy_from_slice(&gw_mac);
+                stack_eth[12] = 0x08;
+                stack_eth[13] = 0x00;
+                stack_eth[14..frame_len].copy_from_slice(ip_pkt);
+                darwin::bpf_write(bpf_fd, &stack_eth[..frame_len]).is_ok()
+            } else {
+                let eth = build_eth_ipv4_frame(client_mac, gw_mac, ip_pkt);
+                darwin::bpf_write(bpf_fd, &eth).is_ok()
+            };
+            if ok {
                 metrics.packets_tx.fetch_add(1, Ordering::Relaxed);
                 metrics.bytes_tx.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
                 metrics.hotspot_packets_tx.fetch_add(1, Ordering::Relaxed);
@@ -1455,9 +1491,11 @@ fn handle_ipv4_packet(
     block_clients_ipv6: bool,
     antidpi_clients_enabled: bool,
     effective_mss: u16,
+    hotspot_mtu: u16,
     iphone_ttl: Option<u8>,
     clients_ttl: Option<u8>,
     tcp_sessions: &mut HashMap<FlowKey, TcpProxySession>,
+    smol_sessions: &mut HashMap<FlowKey, SmolTcpFlow<PacketOrigin>>,
     udp_sessions: &mut HashMap<ClientUdpKey, UdpNatSession>,
     pending_dns: &mut Vec<PendingDnsQuery>,
     fake_ip_pool: &mut FakeIpPool,
@@ -1514,9 +1552,27 @@ fn handle_ipv4_packet(
         };
 
         if (flags & TCP_FLAG_RST) != 0 {
+            let mut removed = false;
             if tcp_sessions.remove(&key).is_some() {
-                metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
+                removed = true;
             }
+            if let Some(mut s) = smol_sessions.remove(&key) {
+                s.ingest_ipv4(ip_pkt, |_| {});
+                removed = true;
+            }
+            if removed {
+                metrics.tcp_sessions.store(tcp_sessions.len() + smol_sessions.len(), Ordering::Relaxed);
+                metrics.smoltcp_sessions.store(smol_sessions.len(), Ordering::Relaxed);
+            }
+            return;
+        }
+
+        // Fast-path: existing smoltcp session handles SYN retransmits, ACKs, data, and FINs via full RFC TCP
+        if let Some(smol_sess) = smol_sessions.get_mut(&key) {
+            let sess_origin = smol_sess.origin;
+            smol_sess.ingest_ipv4(ip_pkt, |reply_ip| {
+                let _ = send_reply_ipv4(sess_origin, utun_fd, bpf_fd, reply_ip, metrics);
+            });
             return;
         }
 
@@ -1548,8 +1604,14 @@ fn handle_ipv4_packet(
                 }
             }
 
-            if tcp_sessions.len() >= MAX_TCP_SESSIONS {
-                evict_oldest_tcp_session(tcp_sessions);
+            if tcp_sessions.len() + smol_sessions.len() >= MAX_TCP_SESSIONS {
+                if smol_sessions.len() >= tcp_sessions.len() {
+                    if let Some((&oldest_k, _)) = smol_sessions.iter().min_by_key(|(_, s)| s.last_active) {
+                        smol_sessions.remove(&oldest_k);
+                    }
+                } else {
+                    evict_oldest_tcp_session(tcp_sessions);
+                }
             }
 
             *seq_seed = seq_seed.wrapping_add(0x0101_0007);
@@ -1594,34 +1656,68 @@ fn handle_ipv4_packet(
                 let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &rst, metrics);
                 return;
             }
+            let use_smoltcp = match origin {
+                PacketOrigin::HotspotBpf { .. } => utun_cfg.hotspot_smoltcp_enabled,
+                PacketOrigin::Utun => utun_cfg.utun_smoltcp_enabled,
+            };
             if let Some((stream, use_socks5)) =
                 open_tcp_bridge_stream(socks5_port, dst_ip, dst_port, uplink_iface)
             {
-                let mut sess = TcpProxySession::new(
-                    stream,
-                    origin,
-                    use_socks5,
-                    key,
-                    remote_domain,
-                    seq_num,
-                    *seq_seed,
-                );
-                let syn_ack = build_ipv4_tcp_packet_with_mss(
-                    dst_ip,
-                    dst_port,
-                    src_ip,
-                    src_port,
-                    sess.local_seq,
-                    sess.client_ack,
-                    TCP_FLAG_SYN | TCP_FLAG_ACK,
-                    calc_tcp_window(&sess),
-                    Some(effective_mss),
-                    &[],
-                );
-                sess.local_seq = sess.local_seq.wrapping_add(1);
-                let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &syn_ack, metrics);
-                tcp_sessions.insert(key, sess);
-                metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
+                if use_smoltcp {
+                    let flow_mtu = match origin {
+                        PacketOrigin::HotspotBpf { .. } => hotspot_mtu,
+                        PacketOrigin::Utun => utun_cfg.mtu.clamp(576, 1500),
+                    };
+                    let total_active = tcp_sessions.len() + smol_sessions.len();
+                    let (tx_buf, rx_buf) = adaptive_tcp_buf_sizes(total_active);
+                    if let Ok(mut smol_sess) = SmolTcpFlow::new(
+                        origin,
+                        src_ip,
+                        src_port,
+                        dst_ip,
+                        dst_port,
+                        remote_domain,
+                        stream,
+                        use_socks5,
+                        flow_mtu,
+                        tx_buf,
+                        rx_buf,
+                        (*seq_seed as u64) ^ ((src_port as u64) << 32) ^ (dst_port as u64),
+                    ) {
+                        smol_sess.ingest_ipv4(ip_pkt, |reply_ip| {
+                            let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, reply_ip, metrics);
+                        });
+                        smol_sessions.insert(key, smol_sess);
+                        metrics.tcp_sessions.store(tcp_sessions.len() + smol_sessions.len(), Ordering::Relaxed);
+                        metrics.smoltcp_sessions.store(smol_sessions.len(), Ordering::Relaxed);
+                    }
+                } else {
+                    let mut sess = TcpProxySession::new(
+                        stream,
+                        origin,
+                        use_socks5,
+                        key,
+                        remote_domain,
+                        seq_num,
+                        *seq_seed,
+                    );
+                    let syn_ack = build_ipv4_tcp_packet_with_mss(
+                        dst_ip,
+                        dst_port,
+                        src_ip,
+                        src_port,
+                        sess.local_seq,
+                        sess.client_ack,
+                        TCP_FLAG_SYN | TCP_FLAG_ACK,
+                        calc_tcp_window(&sess),
+                        Some(effective_mss),
+                        &[],
+                    );
+                    sess.local_seq = sess.local_seq.wrapping_add(1);
+                    let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &syn_ack, metrics);
+                    tcp_sessions.insert(key, sess);
+                    metrics.tcp_sessions.store(tcp_sessions.len() + smol_sessions.len(), Ordering::Relaxed);
+                }
             } else {
                 let rst = build_ipv4_tcp_packet_with_mss(
                     dst_ip,
@@ -1947,6 +2043,7 @@ fn run_utun_loop(
     block_quic: bool,
     client_isolation: bool,
     effective_mss: u16,
+    hotspot_mtu: u16,
     iphone_ttl: Option<u8>,
     clients_ttl: Option<u8>,
     hotspot_sni_enabled: bool,
@@ -1960,8 +2057,10 @@ fn run_utun_loop(
     let mut bpf_buf = vec![0u8; bpf_buflen.max(32768)];
     let mut udp_rx_buf = vec![0u8; 4096];
     let mut tcp_rx_buf = vec![0u8; (effective_mss as usize).clamp(536, 1460)];
+    let mut smol_scratch = vec![0u8; 64 * 1024];
     let mut udp_sessions: HashMap<ClientUdpKey, UdpNatSession> = HashMap::new();
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
+    let mut smol_sessions: HashMap<FlowKey, SmolTcpFlow<PacketOrigin>> = HashMap::new();
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
     let mut pending_dns_v6: Vec<PendingDnsQueryV6> = Vec::new();
     let mut pending_utun_dns_v6: Vec<PendingUtunDnsV6> = Vec::new();
@@ -2078,7 +2177,7 @@ fn run_utun_loop(
         if bpf_fd >= 0 {
             if let Some(gw_ip) = hotspot_gw_ip {
                 let subnet = hotspot_subnet.unwrap_or_else(|| Ipv4Subnet::from_gateway_default(gw_ip));
-                for _ in 0..32 {
+                for _ in 0..64 {
                     match darwin::bpf_read(bpf_fd, &mut bpf_buf) {
                         Ok(n) if n > 18 => {
                             did_work = true;
@@ -2537,9 +2636,11 @@ fn run_utun_loop(
                                                     block_clients_ipv6,
                                                     antidpi_clients_enabled,
                                                     effective_mss,
+                                                    hotspot_mtu,
                                                     iphone_ttl,
                                                     clients_ttl,
                                                     &mut tcp_sessions,
+                                                    &mut smol_sessions,
                                                     &mut udp_sessions,
                                                     &mut pending_dns,
                                                     &mut fake_ip_pool,
@@ -2696,9 +2797,11 @@ fn run_utun_loop(
                             block_clients_ipv6,
                             antidpi_clients_enabled,
                             effective_mss,
+                            hotspot_mtu,
                             iphone_ttl,
                             clients_ttl,
                             &mut tcp_sessions,
+                            &mut smol_sessions,
                             &mut udp_sessions,
                             &mut pending_dns,
                             &mut fake_ip_pool,
@@ -2944,7 +3047,50 @@ fn run_utun_loop(
                     }
                 }
             }
-            metrics.tcp_sessions.store(tcp_sessions.len(), Ordering::Relaxed);
+            metrics.tcp_sessions.store(tcp_sessions.len() + smol_sessions.len(), Ordering::Relaxed);
+        }
+
+        // 2a. Drive RFC-compliant smoltcp TCP sessions (isolated per flow)
+        let mut earliest_smol_poll_ms: Option<u64> = None;
+        if !smol_sessions.is_empty() {
+            let mut dead_smol_keys: Vec<(FlowKey, bool)> = Vec::new();
+            for (&key, sess) in smol_sessions.iter_mut() {
+                let sess_origin = sess.origin;
+                let flow_res = catch_unwind(AssertUnwindSafe(|| {
+                    let outcome = sess.drive(&mut smol_scratch, |reply_ip| {
+                        let _ = send_reply_ipv4(sess_origin, fd, bpf_fd, reply_ip, metrics);
+                    });
+                    if outcome.did_work {
+                        did_work = true;
+                    }
+                    if outcome.dead {
+                        dead_smol_keys.push((key, false));
+                    } else if let Some(ms) = outcome.next_poll_ms {
+                        earliest_smol_poll_ms = Some(match earliest_smol_poll_ms {
+                            Some(cur) => cur.min(ms),
+                            None => ms,
+                        });
+                    }
+                }));
+                if flow_res.is_err() {
+                    metrics.panics_recovered.fetch_add(1, Ordering::Relaxed);
+                    dead_smol_keys.push((key, true));
+                }
+            }
+            if !dead_smol_keys.is_empty() {
+                for (k, abort_rst) in dead_smol_keys {
+                    if let Some(mut s) = smol_sessions.remove(&k) {
+                        if abort_rst {
+                            let sess_origin = s.origin;
+                            s.abort_and_drain(|reply_ip| {
+                                let _ = send_reply_ipv4(sess_origin, fd, bpf_fd, reply_ip, metrics);
+                            });
+                        }
+                    }
+                }
+                metrics.tcp_sessions.store(tcp_sessions.len() + smol_sessions.len(), Ordering::Relaxed);
+                metrics.smoltcp_sessions.store(smol_sessions.len(), Ordering::Relaxed);
+            }
         }
 
         // 2b. Poll unified non-blocking DNS queries (Utun + HotspotBpf)
@@ -3231,6 +3377,9 @@ fn run_utun_loop(
                 for s in tcp_sessions.values() {
                     poll_fds.push(s.stream.as_raw_fd());
                 }
+                for s in smol_sessions.values() {
+                    poll_fds.push(s.stream.as_raw_fd());
+                }
                 for q in &pending_dns {
                     poll_fds.push(q.socket.as_raw_fd());
                 }
@@ -3240,10 +3389,13 @@ fn run_utun_loop(
                 for q in &pending_utun_dns_v6 {
                     poll_fds.push(q.socket.as_raw_fd());
                 }
+                let poll_timeout_ms = earliest_smol_poll_ms
+                    .map(|ms| ms.clamp(1, 15) as i32)
+                    .unwrap_or(15);
                 if poll_fds.is_empty() {
                     std::thread::sleep(Duration::from_millis(5));
                 } else {
-                    let _ = darwin::poll_read_fds(&poll_fds, 15);
+                    let _ = darwin::poll_read_fds(&poll_fds, poll_timeout_ms);
                 }
             }
             #[cfg(not(unix))]
@@ -3290,10 +3442,19 @@ fn create_bound_udp_socket(uplink_iface: &str, is_v6: bool) -> std::io::Result<U
 }
 
 fn write_utun_ipv4(fd: i32, ip_pkt: &[u8], metrics: &UtunMetrics) -> bool {
-    let mut frame = Vec::with_capacity(4 + ip_pkt.len());
-    frame.extend_from_slice(&DARWIN_AF_INET.to_be_bytes());
-    frame.extend_from_slice(ip_pkt);
-    match darwin::utun_write(fd, &frame) {
+    let frame_len = 4 + ip_pkt.len();
+    let res = if frame_len <= 1536 {
+        let mut stack_frame = [0u8; 1536];
+        stack_frame[0..4].copy_from_slice(&DARWIN_AF_INET.to_be_bytes());
+        stack_frame[4..frame_len].copy_from_slice(ip_pkt);
+        darwin::utun_write(fd, &stack_frame[..frame_len])
+    } else {
+        let mut frame = Vec::with_capacity(frame_len);
+        frame.extend_from_slice(&DARWIN_AF_INET.to_be_bytes());
+        frame.extend_from_slice(ip_pkt);
+        darwin::utun_write(fd, &frame)
+    };
+    match res {
         Ok(n) if n > 4 => {
             metrics.packets_tx.fetch_add(1, Ordering::Relaxed);
             metrics.bytes_tx.fetch_add((n - 4) as u64, Ordering::Relaxed);

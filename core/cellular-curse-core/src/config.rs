@@ -275,8 +275,8 @@ impl Default for PerformanceConfig {
             keepalive_idle_secs: 15,
             keepalive_interval_secs: 5,
             keepalive_count: 5,
-            rcvbuf_fast_bytes: 524_288,
-            sndbuf_fast_bytes: 524_288,
+            rcvbuf_fast_bytes: 2_097_152,
+            sndbuf_fast_bytes: 2_097_152,
         }
     }
 }
@@ -348,6 +348,13 @@ pub struct UtunConfig {
     pub drop_ipv6_in_tunnel: bool,
     /// Path-2 userspace software router on bridge100 (disables net.inet.ip.forwarding safely while active)
     pub hotspot_router_enabled: bool,
+    /// RFC-compliant smoltcp userspace TCP engine for hotspot clients (window scaling, retransmit, Cubic).
+    /// Set to false to fall back to the legacy stateless TCP bridge at runtime without reinstalling.
+    #[serde(default = "default_true")]
+    pub hotspot_smoltcp_enabled: bool,
+    /// Optional smoltcp userspace TCP engine for the iPhone's own utun IPv4 TCP path (default false).
+    #[serde(default)]
+    pub utun_smoltcp_enabled: bool,
 }
 
 impl Default for UtunConfig {
@@ -362,6 +369,8 @@ impl Default for UtunConfig {
             relay_udp: true,
             drop_ipv6_in_tunnel: false,
             hotspot_router_enabled: true,
+            hotspot_smoltcp_enabled: true,
+            utun_smoltcp_enabled: false,
         }
     }
 }
@@ -614,8 +623,8 @@ impl CellularCurseConfig {
                 self.performance.keepalive_idle_secs = 10;
                 self.performance.keepalive_interval_secs = 3;
                 self.performance.keepalive_count = 4;
-                self.performance.rcvbuf_fast_bytes = 1_048_576;
-                self.performance.sndbuf_fast_bytes = 1_048_576;
+                self.performance.rcvbuf_fast_bytes = 4_194_304;
+                self.performance.sndbuf_fast_bytes = 4_194_304;
                 self.utun.hotspot_router_enabled = true;
                 self.active_preset = "low_latency_gaming".to_string();
                 self.sanitize();
@@ -968,4 +977,35 @@ dot_primary = "94.140.14.14:853"
         assert_eq!(parsed.adblock.auto_update_hours, 24);
     }
 
+
+    #[test]
+    fn smoltcp_toggles_default_persist_and_survive_presets() {
+        // 1. Old TOML without the new keys loads defaults (hotspot=true, utun=false)
+        let old_toml = r#"
+[utun]
+enabled = true
+hotspot_router_enabled = true
+"#;
+        let parsed: CellularCurseConfig = toml::from_str(old_toml).expect("parse old toml");
+        assert!(parsed.utun.hotspot_smoltcp_enabled);
+        assert!(!parsed.utun.utun_smoltcp_enabled);
+
+        // 2. User-set values survive save/reload AND apply_preset without being overwritten
+        let tmp = std::env::temp_dir().join(format!("cc-smoltcp-persist-{}.toml", std::process::id()));
+        let mut cfg = CellularCurseConfig::default();
+        cfg.utun.hotspot_smoltcp_enabled = false;
+        cfg.utun.utun_smoltcp_enabled = true;
+        cfg.save(&tmp).expect("save custom engine toggles");
+
+        let mut loaded = CellularCurseConfig::load_or_default(&tmp);
+        assert!(!loaded.utun.hotspot_smoltcp_enabled);
+        assert!(loaded.utun.utun_smoltcp_enabled);
+
+        for preset in ["balanced", "stealth_antidpi", "ipv4_lockdown", "low_latency_gaming", "hotspot_shield"] {
+            loaded.apply_preset(preset).expect("apply preset");
+            assert!(!loaded.utun.hotspot_smoltcp_enabled, "preset {preset} must not clobber hotspot_smoltcp_enabled");
+            assert!(loaded.utun.utun_smoltcp_enabled, "preset {preset} must not clobber utun_smoltcp_enabled");
+        }
+        let _ = fs::remove_file(&tmp);
+    }
 }

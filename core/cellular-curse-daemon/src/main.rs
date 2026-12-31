@@ -1,3 +1,4 @@
+use std::time::Instant;
 mod dashboard;
 
 use cellular_curse_core::adblock;
@@ -1993,16 +1994,23 @@ async fn relay_bidirectional(
     let up_task = tokio::spawn(async move {
         let mut tb: Option<TokenBucket> = init_ul.map(TokenBucket::new);
         let mut rng = FastRng::new();
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         let mut first_packet = initial_payload.is_empty();
         let mut chunks_seen: u32 = 0;
         let mut strict_applied = init_strict;
+        let mut ctrl_cache = (false, false, init_dl, init_ul, init_strict);
+        let mut last_ctrl_at = Instant::now() - Duration::from_secs(1);
+        let mut last_flush_at = Instant::now();
+        let mut pending_up: u64 = 0;
+        let mut pending_srtt: u32 = 0;
 
         loop {
-            let (killed, frozen, _eff_dl, eff_ul, eff_strict) = {
+            if last_ctrl_at.elapsed() >= Duration::from_millis(200) {
                 let st = ctx_up.state.read().await;
-                st.effective_conn_controls(conn_id, &client_ip_up, rule_dl, rule_ul, rule_strict)
-            };
+                ctrl_cache = st.effective_conn_controls(conn_id, &client_ip_up, rule_dl, rule_ul, rule_strict);
+                last_ctrl_at = Instant::now();
+            }
+            let (killed, frozen, _eff_dl, eff_ul, eff_strict) = ctrl_cache;
             if killed {
                 break;
             }
@@ -2116,11 +2124,27 @@ async fn relay_bidirectional(
                 0u32
             };
 
+            pending_up = pending_up.saturating_add(sent_bytes as u64);
+            if srtt > 0 {
+                pending_srtt = srtt;
+            }
+            if last_flush_at.elapsed() >= Duration::from_millis(250) {
+                ctx_up
+                    .state
+                    .write()
+                    .await
+                    .add_traffic(conn_id, pending_up, 0, pending_srtt);
+                pending_up = 0;
+                pending_srtt = 0;
+                last_flush_at = Instant::now();
+            }
+        }
+        if pending_up > 0 || pending_srtt > 0 {
             ctx_up
                 .state
                 .write()
                 .await
-                .add_traffic(conn_id, sent_bytes as u64, 0, srtt);
+                .add_traffic(conn_id, pending_up, 0, pending_srtt);
         }
         let _ = u_write.shutdown().await;
     });
@@ -2131,15 +2155,22 @@ async fn relay_bidirectional(
     let dn_task = tokio::spawn(async move {
         let mut tb: Option<TokenBucket> = init_dl.map(TokenBucket::new);
         let mut rng = FastRng::new();
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         let mut chunks_seen: u32 = 0;
         let mut strict_applied = init_strict;
+        let mut ctrl_cache = (false, false, init_dl, init_ul, init_strict);
+        let mut last_ctrl_at = Instant::now() - Duration::from_secs(1);
+        let mut last_flush_at = Instant::now();
+        let mut pending_dn: u64 = 0;
+        let mut pending_srtt: u32 = 0;
 
         loop {
-            let (killed, frozen, eff_dl, _eff_ul, eff_strict) = {
+            if last_ctrl_at.elapsed() >= Duration::from_millis(200) {
                 let st = ctx_dn.state.read().await;
-                st.effective_conn_controls(conn_id, &client_ip_dn, rule_dl, rule_ul, rule_strict)
-            };
+                ctrl_cache = st.effective_conn_controls(conn_id, &client_ip_dn, rule_dl, rule_ul, rule_strict);
+                last_ctrl_at = Instant::now();
+            }
+            let (killed, frozen, eff_dl, _eff_ul, eff_strict) = ctrl_cache;
             if killed {
                 break;
             }
@@ -2225,11 +2256,27 @@ async fn relay_bidirectional(
                 0u32
             };
 
+            pending_dn = pending_dn.saturating_add(n as u64);
+            if srtt > 0 {
+                pending_srtt = srtt;
+            }
+            if last_flush_at.elapsed() >= Duration::from_millis(250) {
+                ctx_dn
+                    .state
+                    .write()
+                    .await
+                    .add_traffic(conn_id, 0, pending_dn, pending_srtt);
+                pending_dn = 0;
+                pending_srtt = 0;
+                last_flush_at = Instant::now();
+            }
+        }
+        if pending_dn > 0 || pending_srtt > 0 {
             ctx_dn
                 .state
                 .write()
                 .await
-                .add_traffic(conn_id, 0, n as u64, srtt);
+                .add_traffic(conn_id, 0, pending_dn, pending_srtt);
         }
         let _ = c_write.shutdown().await;
     });

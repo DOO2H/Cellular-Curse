@@ -135,6 +135,8 @@ pub struct UtunStatus {
     #[serde(default)]
     pub tcp_sessions: usize,
     #[serde(default)]
+    pub smoltcp_sessions: usize,
+    #[serde(default)]
     pub hotspot_router_active: bool,
     #[serde(default)]
     pub hotspot_packets_rx: u64,
