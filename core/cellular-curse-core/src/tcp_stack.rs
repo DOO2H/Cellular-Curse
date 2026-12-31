@@ -571,7 +571,11 @@ impl<O: Copy> SmolTcpFlow<O> {
                         Err(_) => {
                             self.upstream_eof = true;
                             let socket = self.sockets.get_mut::<SmolSocket>(self.handle);
-                            socket.abort();
+                            if socket.send_queue() > 0 {
+                                socket.close();
+                            } else {
+                                socket.abort();
+                            }
                             out.did_work = true;
                             break;
                         }

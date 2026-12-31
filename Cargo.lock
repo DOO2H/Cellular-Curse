@@ -35,6 +35,7 @@ name = "cellular-curse-core"
 version = "2.7.0-beta.8"
 dependencies = [
  "cc",
+ "libc",
  "rustls",
  "serde",
  "smoltcp",

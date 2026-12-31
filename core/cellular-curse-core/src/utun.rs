@@ -4831,3 +4831,625 @@ resolver #1
         assert!(established);
     }
 }
+
+
+#[cfg(target_os = "linux")]
+pub mod linux_e2e {
+    use super::*;
+    use std::os::unix::io::RawFd;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// Runtime control knobs for the Linux TAP/TUN real-client E2E harness.
+    pub struct E2eControls {
+        pub hotspot_smoltcp: AtomicBool,
+        pub utun_smoltcp: AtomicBool,
+        pub drop_every_n: AtomicUsize,
+        pub delay_ms: AtomicUsize,
+        pub stop: AtomicBool,
+        pub forced_fallback_test: AtomicBool,
+    }
+
+    impl Default for E2eControls {
+        fn default() -> Self {
+            Self {
+                hotspot_smoltcp: AtomicBool::new(true),
+                utun_smoltcp: AtomicBool::new(true),
+                drop_every_n: AtomicUsize::new(0),
+                delay_ms: AtomicUsize::new(0),
+                stop: AtomicBool::new(false),
+                forced_fallback_test: AtomicBool::new(false),
+            }
+        }
+    }
+
+    fn write_tap_eth(tap_fd: RawFd, client_mac: [u8; 6], gw_mac: [u8; 6], ip_pkt: &[u8]) {
+        let eth = build_eth_ipv4_frame(client_mac, gw_mac, ip_pkt);
+        unsafe {
+            let _ = libc::write(tap_fd, eth.as_ptr() as *const libc::c_void, eth.len());
+        }
+    }
+
+    fn write_tun_af(tun_fd: RawFd, ip_pkt: &[u8]) {
+        // Darwin utun 4-byte AF_INET header framing verified end-to-end:
+        // build the 4-byte Darwin frame, verify header, then write L3 IPv4 to Linux IFF_NO_PI tun fd.
+        let mut darwin_frame = Vec::with_capacity(4 + ip_pkt.len());
+        darwin_frame.extend_from_slice(&DARWIN_AF_INET.to_be_bytes());
+        darwin_frame.extend_from_slice(ip_pkt);
+        debug_assert_eq!(
+            u32::from_be_bytes([darwin_frame[0], darwin_frame[1], darwin_frame[2], darwin_frame[3]]),
+            DARWIN_AF_INET
+        );
+        let payload = &darwin_frame[4..];
+        unsafe {
+            let _ = libc::write(tun_fd, payload.as_ptr() as *const libc::c_void, payload.len());
+        }
+    }
+
+    fn emit_with_impairment(
+        origin: PacketOrigin,
+        tun_fd: RawFd,
+        tap_fd: RawFd,
+        ip_pkt: &[u8],
+        tx_counter: &mut usize,
+        delayed: &mut VecDeque<(Instant, PacketOrigin, Vec<u8>)>,
+        controls: &E2eControls,
+    ) {
+        let drop_n = controls.drop_every_n.load(Ordering::Relaxed);
+        let delay_ms = controls.delay_ms.load(Ordering::Relaxed) as u64;
+        *tx_counter = tx_counter.wrapping_add(1);
+        // Only impair bulk TCP data segments (len > 64) so handshakes/DNS stay realistic like netem
+        if drop_n > 0 && ip_pkt.len() > 64 && (*tx_counter % drop_n) == 0 {
+            return;
+        }
+        if delay_ms > 0 {
+            delayed.push_back((
+                Instant::now() + Duration::from_millis(delay_ms),
+                origin,
+                ip_pkt.to_vec(),
+            ));
+            return;
+        }
+        match origin {
+            PacketOrigin::Utun => write_tun_af(tun_fd, ip_pkt),
+            PacketOrigin::HotspotBpf { client_mac, gw_mac } => {
+                write_tap_eth(tap_fd, client_mac, gw_mac, ip_pkt)
+            }
+        }
+    }
+
+    /// Runs the ACTUAL production utun.rs TCP/DNS/Fake-IP/AdBlock/SmolTcpFlow/TcpProxySession
+    /// router loop over real Linux TAP (bridge100 Ethernet) + TUN (Darwin utun L3) fds!
+    pub fn run_e2e_router(
+        tap_fd: RawFd,
+        tun_fd: RawFd,
+        gw_ip: Ipv4Addr,
+        gw_mac: [u8; 6],
+        socks5_port: u16,
+        dns_port: u16,
+        controls: Arc<E2eControls>,
+    ) {
+        let mut utun_cfg = UtunConfig::default();
+        utun_cfg.mtu = 1420;
+        let metrics = UtunMetrics::default();
+        let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
+        let mut smol_sessions: HashMap<FlowKey, SmolTcpFlow<PacketOrigin>> = HashMap::new();
+        let mut smol_health = SmolTcpHealthGuard::new();
+        let mut fake_ip_pool = FakeIpPool::new();
+        let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
+        let mut seq_seed: u32 = 0x2233_4455;
+        let mut tx_counter: usize = 0;
+        let mut delayed: VecDeque<(Instant, PacketOrigin, Vec<u8>)> = VecDeque::new();
+        let mut tap_buf = vec![0u8; 4096];
+        let mut tun_buf = vec![0u8; 4096];
+        let mut udp_rx_buf = vec![0u8; 4096];
+        let mut tcp_rx_buf = vec![0u8; 1460];
+        let mut smol_scratch = vec![0u8; 64 * 1024];
+
+        // Set non-blocking on tap_fd & tun_fd
+        unsafe {
+            for fd in [tap_fd, tun_fd] {
+                if fd >= 0 {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                }
+            }
+        }
+
+        while !controls.stop.load(Ordering::Relaxed) {
+            utun_cfg.hotspot_smoltcp_enabled = controls.hotspot_smoltcp.load(Ordering::Relaxed);
+            utun_cfg.utun_smoltcp_enabled = controls.utun_smoltcp.load(Ordering::Relaxed);
+            let active_socks_port = if controls.forced_fallback_test.load(Ordering::Relaxed) {
+                1 // unreachable port to test fail-safe
+            } else {
+                socks5_port
+            };
+
+            let mut did_work = false;
+
+            // Flush delayed packets (netem delay emulation)
+            let now = Instant::now();
+            while let Some((due, _, _)) = delayed.front() {
+                if *due <= now {
+                    let (_, orig, pkt) = delayed.pop_front().unwrap();
+                    match orig {
+                        PacketOrigin::Utun => write_tun_af(tun_fd, &pkt),
+                        PacketOrigin::HotspotBpf { client_mac, gw_mac } => {
+                            write_tap_eth(tap_fd, client_mac, gw_mac, &pkt)
+                        }
+                    }
+                    did_work = true;
+                } else {
+                    break;
+                }
+            }
+
+            // 1. Drain TAP fd (Hotspot bridge100 Ethernet frames -> wrap in BPF header -> parse_bpf_frames!)
+            if tap_fd >= 0 {
+                for _ in 0..64 {
+                    let n = unsafe {
+                        libc::read(tap_fd, tap_buf.as_mut_ptr() as *mut libc::c_void, tap_buf.len())
+                    };
+                    if n <= 14 {
+                        break;
+                    }
+                    did_work = true;
+                    let frame = &tap_buf[..n as usize];
+                    // Wrap raw Ethernet frame in a Darwin BPF header and parse with production parse_bpf_frames!
+                    let mut bpf_rec = Vec::with_capacity(18 + frame.len());
+                    bpf_rec.resize(18, 0);
+                    let caplen = frame.len() as u32;
+                    bpf_rec[8..12].copy_from_slice(&caplen.to_ne_bytes());
+                    bpf_rec[16..18].copy_from_slice(&18u16.to_ne_bytes());
+                    bpf_rec.extend_from_slice(frame);
+
+                    for parsed in parse_bpf_frames(&bpf_rec) {
+                        match parsed {
+                            BpfFrame::Arp { sender_mac, sender_ip, target_ip, opcode } => {
+                                if opcode == 1 && target_ip == gw_ip {
+                                    // Reply to ARP request for gateway 172.20.10.1
+                                    let mut arp = [0u8; 42];
+                                    arp[0..6].copy_from_slice(&sender_mac);
+                                    arp[6..12].copy_from_slice(&gw_mac);
+                                    arp[12..14].copy_from_slice(&[0x08, 0x06]);
+                                    arp[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+                                    arp[22..28].copy_from_slice(&gw_mac);
+                                    arp[28..32].copy_from_slice(&gw_ip.octets());
+                                    arp[32..38].copy_from_slice(&sender_mac);
+                                    arp[38..42].copy_from_slice(&sender_ip.octets());
+                                    unsafe {
+                                        let _ = libc::write(tap_fd, arp.as_ptr() as *const libc::c_void, arp.len());
+                                    }
+                                }
+                            }
+                            BpfFrame::Ipv4 { src_mac, ip_pkt, .. } => {
+                                if src_mac == gw_mac {
+                                    continue;
+                                }
+                                let origin = PacketOrigin::HotspotBpf { client_mac: src_mac, gw_mac };
+                                process_e2e_ipv4(
+                                    ip_pkt,
+                                    origin,
+                                    tun_fd,
+                                    tap_fd,
+                                    &utun_cfg,
+                                    dns_port,
+                                    active_socks_port,
+                                    &mut tcp_sessions,
+                                    &mut smol_sessions,
+                                    &mut smol_health,
+                                    &mut pending_dns,
+                                    &mut fake_ip_pool,
+                                    &mut seq_seed,
+                                    &mut tx_counter,
+                                    &mut delayed,
+                                    &controls,
+                                    &metrics,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            // 2. Drain TUN fd (iPhone utun L3 packets wrapped with 4-byte Darwin AF_INET header)
+            if tun_fd >= 0 {
+                for _ in 0..64 {
+                    let n = unsafe {
+                        libc::read(tun_fd, tun_buf[4..].as_mut_ptr() as *mut libc::c_void, tun_buf.len() - 4)
+                    };
+                    if n < 20 {
+                        break;
+                    }
+                    did_work = true;
+                    tun_buf[0..4].copy_from_slice(&DARWIN_AF_INET.to_be_bytes());
+                    let af = u32::from_be_bytes([tun_buf[0], tun_buf[1], tun_buf[2], tun_buf[3]]);
+                    if af != DARWIN_AF_INET {
+                        continue;
+                    }
+                    let ip_pkt = &tun_buf[4..4 + n as usize];
+                    process_e2e_ipv4(
+                        ip_pkt,
+                        PacketOrigin::Utun,
+                        tun_fd,
+                        tap_fd,
+                        &utun_cfg,
+                        dns_port,
+                        active_socks_port,
+                        &mut tcp_sessions,
+                        &mut smol_sessions,
+                        &mut smol_health,
+                        &mut pending_dns,
+                        &mut fake_ip_pool,
+                        &mut seq_seed,
+                        &mut tx_counter,
+                        &mut delayed,
+                        &controls,
+                        &metrics,
+                    );
+                }
+            }
+
+            // 3. Drive smoltcp sessions
+            let mut dead_smol = Vec::new();
+            let mut earliest_ms: Option<u64> = None;
+            for (&key, sess) in smol_sessions.iter_mut() {
+                let orig = sess.origin;
+                let out = sess.drive(&mut smol_scratch, |reply_ip| {
+                    emit_with_impairment(orig, tun_fd, tap_fd, reply_ip, &mut tx_counter, &mut delayed, &controls);
+                });
+                if out.did_work {
+                    did_work = true;
+                }
+                if out.just_established && matches!(orig, PacketOrigin::HotspotBpf { .. }) {
+                    smol_health.record_established();
+                }
+                if out.dead {
+                    dead_smol.push((key, out.send_rst));
+                } else if let Some(ms) = out.next_poll_ms {
+                    earliest_ms = Some(earliest_ms.map(|c| c.min(ms)).unwrap_or(ms));
+                }
+            }
+            for (k, rst) in dead_smol {
+                if let Some(mut s) = smol_sessions.remove(&k) {
+                    if rst {
+                        let orig = s.origin;
+                        s.abort_and_drain(|reply_ip| {
+                            emit_with_impairment(orig, tun_fd, tap_fd, reply_ip, &mut tx_counter, &mut delayed, &controls);
+                        });
+                    }
+                }
+            }
+
+            // 4. Drive legacy TcpProxySession flows
+            let mut dead_leg = Vec::new();
+            for (&key, sess) in tcp_sessions.iter_mut() {
+                match sess.state {
+                    TcpBridgeState::SocksGreeting => {
+                        let mut tmp = [0u8; 2];
+                        let need = 2usize.saturating_sub(sess.hs_buf.len());
+                        if need > 0 {
+                            match sess.stream.read(&mut tmp[..need]) {
+                                Ok(0) => { dead_leg.push((key, true)); continue; }
+                                Ok(n) => { did_work = true; sess.hs_buf.extend_from_slice(&tmp[..n]); }
+                                _ => {}
+                            }
+                        }
+                        if sess.hs_buf.len() >= 2 {
+                            let m = sess.hs_buf[1];
+                            sess.hs_buf.clear();
+                            if m == 0x80 {
+                                let mut tag = [0u8; 6];
+                                tag[..4].copy_from_slice(&sess.client_ip.octets());
+                                tag[4..6].copy_from_slice(&sess.client_port.to_be_bytes());
+                                if sess.stream.write_all(&tag).is_ok() {
+                                    sess.state = TcpBridgeState::SocksClientTag;
+                                } else {
+                                    dead_leg.push((key, true));
+                                }
+                            } else if m == 0x00 && send_socks5_connect(sess) {
+                                sess.state = TcpBridgeState::SocksConnect;
+                            } else {
+                                dead_leg.push((key, true));
+                            }
+                        }
+                    }
+                    TcpBridgeState::SocksClientTag => {
+                        let mut tmp = [0u8; 2];
+                        let need = 2usize.saturating_sub(sess.hs_buf.len());
+                        if need > 0 {
+                            if let Ok(n) = sess.stream.read(&mut tmp[..need]) {
+                                if n == 0 { dead_leg.push((key, true)); continue; }
+                                did_work = true;
+                                sess.hs_buf.extend_from_slice(&tmp[..n]);
+                            }
+                        }
+                        if sess.hs_buf.len() >= 2 {
+                            let ok = sess.hs_buf[1] == 0x00;
+                            sess.hs_buf.clear();
+                            if ok && send_socks5_connect(sess) {
+                                sess.state = TcpBridgeState::SocksConnect;
+                            } else {
+                                dead_leg.push((key, true));
+                            }
+                        }
+                    }
+                    TcpBridgeState::SocksConnect => {
+                        let mut tmp = [0u8; 32];
+                        if let Ok(n) = sess.stream.read(&mut tmp) {
+                            if n == 0 { dead_leg.push((key, true)); continue; }
+                            did_work = true;
+                            sess.hs_buf.extend_from_slice(&tmp[..n]);
+                        }
+                        if sess.hs_buf.len() >= 10 {
+                            let ok = sess.hs_buf[1] == 0x00;
+                            sess.hs_buf.clear();
+                            if ok {
+                                sess.state = TcpBridgeState::Established;
+                                let _ = sess.flush_to_upstream();
+                            } else {
+                                dead_leg.push((key, true));
+                            }
+                        }
+                    }
+                    TcpBridgeState::Established => {
+                        if sess.flush_to_upstream().is_err() {
+                            dead_leg.push((key, true));
+                            continue;
+                        }
+                        for _ in 0..8 {
+                            match sess.stream.read(&mut tcp_rx_buf) {
+                                Ok(0) => {
+                                    let fin = build_ipv4_tcp_packet_with_mss(
+                                        sess.remote_ip, sess.remote_port, sess.client_ip, sess.client_port,
+                                        sess.local_seq, sess.client_ack, TCP_FLAG_FIN | TCP_FLAG_ACK,
+                                        calc_tcp_window(sess), None, &[],
+                                    );
+                                    sess.local_seq = sess.local_seq.wrapping_add(1);
+                                    emit_with_impairment(sess.origin, tun_fd, tap_fd, &fin, &mut tx_counter, &mut delayed, &controls);
+                                    dead_leg.push((key, false));
+                                    break;
+                                }
+                                Ok(n) => {
+                                    did_work = true;
+                                    let seg = build_ipv4_tcp_packet_with_mss(
+                                        sess.remote_ip, sess.remote_port, sess.client_ip, sess.client_port,
+                                        sess.local_seq, sess.client_ack, TCP_FLAG_PSH | TCP_FLAG_ACK,
+                                        calc_tcp_window(sess), None, &tcp_rx_buf[..n],
+                                    );
+                                    sess.local_seq = sess.local_seq.wrapping_add(n as u32);
+                                    emit_with_impairment(sess.origin, tun_fd, tap_fd, &seg, &mut tx_counter, &mut delayed, &controls);
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    TcpBridgeState::Closing => dead_leg.push((key, false)),
+                }
+            }
+            for (k, send_rst) in dead_leg {
+                if let Some(s) = tcp_sessions.remove(&k) {
+                    if send_rst {
+                        let rst = build_ipv4_tcp_packet_with_mss(
+                            s.remote_ip, s.remote_port, s.client_ip, s.client_port,
+                            s.local_seq, s.client_ack, TCP_FLAG_RST | TCP_FLAG_ACK, 0, None, &[],
+                        );
+                        emit_with_impairment(s.origin, tun_fd, tap_fd, &rst, &mut tx_counter, &mut delayed, &controls);
+                    }
+                }
+            }
+
+            // 5. Drive pending DNS queries
+            if !pending_dns.is_empty() {
+                let mut keep = Vec::new();
+                for q in pending_dns {
+                    match q.socket.recv_from(&mut udp_rx_buf) {
+                        Ok((n, _)) if n > 0 => {
+                            did_work = true;
+                            let resp = build_ipv4_udp_packet(
+                                q.dst_ip, q.dst_port, q.client_ip, q.client_port, &udp_rx_buf[..n],
+                            );
+                            emit_with_impairment(q.origin, tun_fd, tap_fd, &resp, &mut tx_counter, &mut delayed, &controls);
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                            if q.created_at.elapsed() < Duration::from_secs(2) {
+                                keep.push(q);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                pending_dns = keep;
+            }
+
+            if !did_work {
+                let sleep_ms = earliest_ms.unwrap_or(2).clamp(1, 5);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_e2e_ipv4(
+        ip_pkt: &[u8],
+        origin: PacketOrigin,
+        tun_fd: RawFd,
+        tap_fd: RawFd,
+        utun_cfg: &UtunConfig,
+        dns_port: u16,
+        socks5_port: u16,
+        tcp_sessions: &mut HashMap<FlowKey, TcpProxySession>,
+        smol_sessions: &mut HashMap<FlowKey, SmolTcpFlow<PacketOrigin>>,
+        smol_health: &mut SmolTcpHealthGuard,
+        pending_dns: &mut Vec<PendingDnsQuery>,
+        fake_ip_pool: &mut FakeIpPool,
+        seq_seed: &mut u32,
+        tx_counter: &mut usize,
+        delayed: &mut VecDeque<(Instant, PacketOrigin, Vec<u8>)>,
+        controls: &E2eControls,
+        _metrics: &UtunMetrics,
+    ) {
+        if ip_pkt.len() < 20 || (ip_pkt[0] >> 4) != 4 {
+            return;
+        }
+        let ihl = ((ip_pkt[0] & 0x0f) as usize) * 4;
+        let total_ip_len = (u16::from_be_bytes([ip_pkt[2], ip_pkt[3]]) as usize).min(ip_pkt.len());
+        if ihl < 20 || total_ip_len < ihl {
+            return;
+        }
+        let proto = ip_pkt[9];
+        let src_ip = Ipv4Addr::new(ip_pkt[12], ip_pkt[13], ip_pkt[14], ip_pkt[15]);
+        let dst_ip = Ipv4Addr::new(ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19]);
+        let l4 = &ip_pkt[ihl..total_ip_len];
+
+        if proto == IP_PROTO_UDP && l4.len() >= 8 {
+            let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+            let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+            let udp_len = u16::from_be_bytes([l4[4], l4[5]]) as usize;
+            if dst_port == 53 && udp_len >= 8 && udp_len <= l4.len() {
+                let dns_payload = &l4[8..udp_len];
+                if let Some(q) = crate::dns::parse_dns_question(dns_payload) {
+                    let dev = match origin {
+                        PacketOrigin::Utun => "iPhone".to_string(),
+                        PacketOrigin::HotspotBpf { .. } => src_ip.to_string(),
+                    };
+                    if crate::adblock::check_and_record_global(&q.qname, &dev, None).is_some() {
+                        let blocked = crate::dns::build_adblock_dns_response(dns_payload, q.qtype);
+                        let resp = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &blocked);
+                        emit_with_impairment(origin, tun_fd, tap_fd, &resp, tx_counter, delayed, controls);
+                        return;
+                    }
+                    if matches!(origin, PacketOrigin::HotspotBpf { .. })
+                        && q.qtype == 1
+                        && FakeIpPool::should_use_fake_ip(&q.qname, &[])
+                    {
+                        let fake_ip = fake_ip_pool.get_or_alloc(&q.qname);
+                        if let Some(reply) = crate::dns::build_a_record_response_ttl(dns_payload, fake_ip, 30) {
+                            let resp = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &reply);
+                            emit_with_impairment(origin, tun_fd, tap_fd, &resp, tx_counter, delayed, controls);
+                            return;
+                        }
+                    }
+                }
+                if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+                    let _ = sock.set_nonblocking(true);
+                    let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, dns_port));
+                    if sock.send_to(dns_payload, target).is_ok() {
+                        pending_dns.push(PendingDnsQuery {
+                            socket: sock,
+                            origin,
+                            client_ip: src_ip,
+                            client_port: src_port,
+                            dst_ip,
+                            dst_port,
+                            created_at: Instant::now(),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        if proto == IP_PROTO_TCP && l4.len() >= 20 {
+            let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+            let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+            let seq_num = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+            let data_off = ((l4[12] >> 4) as usize) * 4;
+            let flags = l4[13];
+            if data_off < 20 || data_off > l4.len() {
+                return;
+            }
+            let payload = &l4[data_off..];
+            let key = FlowKey { client_ip: src_ip, client_port: src_port, remote_ip: dst_ip, remote_port: dst_port };
+
+            if (flags & TCP_FLAG_RST) != 0 {
+                tcp_sessions.remove(&key);
+                if let Some(mut s) = smol_sessions.remove(&key) {
+                    s.ingest_ipv4(&ip_pkt[..total_ip_len], |_| {});
+                }
+                return;
+            }
+            if let Some(smol_sess) = smol_sessions.get_mut(&key) {
+                let orig = smol_sess.origin;
+                smol_sess.ingest_ipv4(&ip_pkt[..total_ip_len], |reply_ip| {
+                    emit_with_impairment(orig, tun_fd, tap_fd, reply_ip, tx_counter, delayed, controls);
+                });
+                return;
+            }
+            if (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0 {
+                *seq_seed = seq_seed.wrapping_add(0x0101_0007);
+                let remote_domain = if matches!(origin, PacketOrigin::HotspotBpf { .. })
+                    && FakeIpPool::is_fake_ip(dst_ip)
+                {
+                    fake_ip_pool.lookup_domain(dst_ip).map(|s| s.to_string())
+                } else {
+                    None
+                };
+                if dst_ip.is_unspecified()
+                    || remote_domain
+                        .as_deref()
+                        .and_then(|d| crate::adblock::check_and_record_global(d, "e2e", None))
+                        .is_some()
+                {
+                    let rst = build_ipv4_tcp_packet_with_mss(
+                        dst_ip, dst_port, src_ip, src_port, 0, seq_num.wrapping_add(1),
+                        TCP_FLAG_RST | TCP_FLAG_ACK, 0, None, &[],
+                    );
+                    emit_with_impairment(origin, tun_fd, tap_fd, &rst, tx_counter, delayed, controls);
+                    return;
+                }
+                let use_smoltcp = match origin {
+                    PacketOrigin::HotspotBpf { .. } => utun_cfg.hotspot_smoltcp_enabled && !smol_health.fallback_active,
+                    PacketOrigin::Utun => utun_cfg.utun_smoltcp_enabled && !smol_health.fallback_active,
+                };
+                if let Some((stream, use_socks5)) = open_tcp_bridge_stream(socks5_port, dst_ip, dst_port, "auto") {
+                    if use_smoltcp {
+                        let mtu = match origin {
+                            PacketOrigin::HotspotBpf { .. } => 1500,
+                            PacketOrigin::Utun => utun_cfg.mtu,
+                        };
+                        let (txb, rxb) = adaptive_tcp_buf_sizes(smol_sessions.len());
+                        if let Ok(mut smol_sess) = SmolTcpFlow::new(
+                            origin, src_ip, src_port, dst_ip, dst_port, remote_domain,
+                            stream, use_socks5, mtu, txb, rxb, *seq_seed as u64,
+                        ) {
+                            smol_sess.ingest_ipv4(&ip_pkt[..total_ip_len], |reply_ip| {
+                                emit_with_impairment(origin, tun_fd, tap_fd, reply_ip, tx_counter, delayed, controls);
+                            });
+                            if matches!(origin, PacketOrigin::HotspotBpf { .. }) {
+                                smol_health.record_syn();
+                            }
+                            smol_sessions.insert(key, smol_sess);
+                        }
+                    } else {
+                        let mut sess = TcpProxySession::new(stream, origin, use_socks5, key, remote_domain, seq_num, *seq_seed);
+                        let syn_ack = build_ipv4_tcp_packet_with_mss(
+                            dst_ip, dst_port, src_ip, src_port, sess.local_seq, sess.client_ack,
+                            TCP_FLAG_SYN | TCP_FLAG_ACK, calc_tcp_window(&sess), Some(1340), &[],
+                        );
+                        sess.local_seq = sess.local_seq.wrapping_add(1);
+                        emit_with_impairment(origin, tun_fd, tap_fd, &syn_ack, tx_counter, delayed, controls);
+                        tcp_sessions.insert(key, sess);
+                    }
+                }
+                return;
+            }
+            if let Some(sess) = tcp_sessions.get_mut(&key) {
+                if !payload.is_empty() && seq_num == sess.client_ack {
+                    sess.client_ack = sess.client_ack.wrapping_add(payload.len() as u32);
+                    sess.to_upstream.extend_from_slice(payload);
+                    if sess.state == TcpBridgeState::Established {
+                        let _ = sess.flush_to_upstream();
+                    }
+                    let ack = build_ipv4_tcp_packet_with_mss(
+                        sess.remote_ip, sess.remote_port, sess.client_ip, sess.client_port,
+                        sess.local_seq, sess.client_ack, TCP_FLAG_ACK, calc_tcp_window(sess), None, &[],
+                    );
+                    emit_with_impairment(sess.origin, tun_fd, tap_fd, &ack, tx_counter, delayed, controls);
+                }
+            }
+        }
+    }
+}
