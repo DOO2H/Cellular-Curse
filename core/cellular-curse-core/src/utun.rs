@@ -161,6 +161,8 @@ pub struct UtunFingerprint {
     pub effective_mss: u16,
     pub clients_ttl: Option<u8>,
     pub iphone_ttl: Option<u8>,
+    pub block_clients_ipv6: bool,
+    pub antidpi_clients_enabled: bool,
 }
 
 impl UtunFingerprint {
@@ -197,6 +199,8 @@ impl UtunFingerprint {
             effective_mss: compute_effective_mss(cfg.utun.mtu, &cfg.obfuscation),
             clients_ttl: if cfg.ttl.custom_clients_ttl_enabled { Some(cfg.ttl.clients_ttl) } else { None },
             iphone_ttl: if cfg.ttl.custom_iphone_ttl_enabled { Some(cfg.ttl.iphone_ttl) } else { None },
+            block_clients_ipv6: cfg.effective_block_clients_ipv6(),
+            antidpi_clients_enabled: cfg.antidpi.enabled_clients,
         }
     }
 }
@@ -328,11 +332,38 @@ pub fn recover_forwarding_if_dirty() -> bool {
     recover_forwarding_if_dirty_paths(&[FORWARDING_FLAG_PRIMARY, FORWARDING_FLAG_FALLBACK])
 }
 
+/// Returns true if a hotspot client DNS query type should be stripped synchronously
+/// (AAAA=28, SVCB=64, HTTPS=65) so hotspot clients do not bypass the IPv4 Path-2 router
+/// via IPv6 or HTTPS-RR QUIC hints. Never affects the iPhone's own utun DNS path.
+pub fn should_strip_hotspot_dns_qtype(
+    qtype: u16,
+    hotspot_router_active: bool,
+    block_clients_ipv6: bool,
+) -> bool {
+    (hotspot_router_active || block_clients_ipv6) && matches!(qtype, 28 | 64 | 65)
+}
+
+/// Returns true if UDP/443 (QUIC) should be rejected with ICMP Port Unreachable so browsers
+/// fall back cleanly to TCP/443 TLS. Phone (utun) behavior is strictly unchanged (`block_quic`);
+/// hotspot clients also block QUIC whenever `antidpi_clients_enabled` is true so Anti-DPI applies.
+pub fn should_block_quic_for_origin(
+    is_hotspot_client: bool,
+    block_quic: bool,
+    antidpi_clients_enabled: bool,
+) -> bool {
+    if is_hotspot_client {
+        block_quic || antidpi_clients_enabled
+    } else {
+        block_quic
+    }
+}
+
 fn recover_forwarding_if_dirty_paths(paths: &[&str]) -> bool {
     let mut recovered = false;
     for p in paths {
         if Path::new(p).exists() {
             let _ = darwin::sysctl_set_i32("net.inet.ip.forwarding", 1);
+            let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 1);
             let _ = fs::remove_file(p);
             recovered = true;
         }
@@ -340,7 +371,7 @@ fn recover_forwarding_if_dirty_paths(paths: &[&str]) -> bool {
     recovered
 }
 
-fn disable_ip_forwarding_safely() -> Result<String, String> {
+fn disable_ip_forwarding_safely(hotspot_if: &str) -> Result<String, String> {
     let flag_path = if write_flag_file_sync(FORWARDING_FLAG_PRIMARY).is_ok() {
         FORWARDING_FLAG_PRIMARY.to_string()
     } else if write_flag_file_sync(FORWARDING_FLAG_FALLBACK).is_ok() {
@@ -355,12 +386,24 @@ fn disable_ip_forwarding_safely() -> Result<String, String> {
             "تعذر تعطيل net.inet.ip.forwarding (errno={err}) — تفعيل وضع fail-open"
         ));
     }
+    // Also disable IPv6 kernel forwarding + bridge100 ND6 so hotspot clients cannot bypass
+    // the IPv4 Path-2 userspace router over IPv6 (does not affect iPhone's own pdp_ip0 IPv6).
+    let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
+    if !hotspot_if.is_empty() && hotspot_if != "lo0" {
+        let _ = darwin::set_iface_ipv6_disabled(hotspot_if, true);
+    }
     Ok(flag_path)
 }
 
-fn restore_ip_forwarding(flag_path: &Option<String>) {
+fn restore_ip_forwarding(flag_path: &Option<String>, hotspot_if: &str, restore_clients_v6: bool) {
     if let Some(p) = flag_path {
         let _ = darwin::sysctl_set_i32("net.inet.ip.forwarding", 1);
+        if restore_clients_v6 {
+            let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 1);
+            if !hotspot_if.is_empty() && hotspot_if != "lo0" {
+                let _ = darwin::set_iface_ipv6_disabled(hotspot_if, false);
+            }
+        }
         let _ = fs::remove_file(p);
     }
     let _ = fs::remove_file(FORWARDING_FLAG_PRIMARY);
@@ -371,13 +414,19 @@ struct TunnelResourceGuard {
     fd: i32,
     bpf_fd: i32,
     ifname: String,
+    hotspot_if: String,
+    restore_clients_v6: bool,
     routes_installed: bool,
     forwarding_flag_path: Option<String>,
 }
 
 impl Drop for TunnelResourceGuard {
     fn drop(&mut self) {
-        restore_ip_forwarding(&self.forwarding_flag_path);
+        restore_ip_forwarding(
+            &self.forwarding_flag_path,
+            &self.hotspot_if,
+            self.restore_clients_v6,
+        );
         if self.bpf_fd >= 0 {
             darwin::close_fd(self.bpf_fd);
             self.bpf_fd = -1;
@@ -581,6 +630,8 @@ pub fn start_utun_tunnel(
     } else {
         None
     };
+    let worker_block_clients_ipv6 = cfg.effective_block_clients_ipv6();
+    let worker_antidpi_clients_enabled = cfg.antidpi.enabled_clients;
 
     let hs_if_name = if cfg.proxy.hotspot_interface.trim().is_empty() {
         "bridge100".to_string()
@@ -617,7 +668,7 @@ pub fn start_utun_tunnel(
     // AND the crash-recovery flag was persisted to disk first.
     let (forwarding_flag_path, hotspot_router_active) =
         if cfg.utun.hotspot_router_enabled && bpf_fd >= 0 && hotspot_subnet.is_some() {
-            match disable_ip_forwarding_safely() {
+            match disable_ip_forwarding_safely(&hs_if_name) {
                 Ok(flag_path) => {
                     metrics.hotspot_router_active.store(true, Ordering::SeqCst);
                     metrics.ip_forwarding_disabled.store(true, Ordering::SeqCst);
@@ -633,6 +684,8 @@ pub fn start_utun_tunnel(
         };
 
     let flag_for_err = forwarding_flag_path.clone();
+    let hs_if_for_err = hs_if_name.clone();
+    let restore_v6_on_exit = !worker_block_clients_ipv6;
     let jh = std::thread::Builder::new()
         .name(format!("cc-utun-{ifname}"))
         .spawn(move || {
@@ -640,6 +693,8 @@ pub fn start_utun_tunnel(
                 fd,
                 bpf_fd,
                 ifname: worker_ifname,
+                hotspot_if: hs_if_name,
+                restore_clients_v6: restore_v6_on_exit,
                 routes_installed,
                 forwarding_flag_path,
             };
@@ -651,6 +706,8 @@ pub fn start_utun_tunnel(
                 hotspot_subnet,
                 hotspot_gw_mac,
                 hotspot_router_active,
+                worker_block_clients_ipv6,
+                worker_antidpi_clients_enabled,
                 &worker_utun_cfg,
                 &worker_uplink,
                 worker_dns_enabled,
@@ -673,7 +730,7 @@ pub fn start_utun_tunnel(
             worker_metrics.active.store(false, Ordering::SeqCst);
         })
         .map_err(|e| {
-            restore_ip_forwarding(&flag_for_err);
+            restore_ip_forwarding(&flag_for_err, &hs_if_for_err, restore_v6_on_exit);
             if bpf_fd >= 0 {
                 darwin::close_fd(bpf_fd);
             }
@@ -969,6 +1026,9 @@ fn handle_ipv4_packet(
     dns_port: u16,
     socks5_port: u16,
     block_quic: bool,
+    hotspot_router_active: bool,
+    block_clients_ipv6: bool,
+    antidpi_clients_enabled: bool,
     effective_mss: u16,
     iphone_ttl: Option<u8>,
     clients_ttl: Option<u8>,
@@ -1195,8 +1255,24 @@ fn handle_ipv4_packet(
         }
         let payload = &l4[8..udp_len];
 
-        // Intercept UDP/53 DNS to local Smart DNS (DoT/DoH + AAAA policy)
+        // Intercept UDP/53 DNS to local Smart DNS (DoT/DoH + AAAA/HTTPS policy)
         if dst_port == 53 && utun_cfg.intercept_dns && dns_enabled {
+            if matches!(origin, PacketOrigin::HotspotBpf { .. }) {
+                if let Some(q) = crate::dns::parse_dns_question(payload) {
+                    if should_strip_hotspot_dns_qtype(
+                        q.qtype,
+                        hotspot_router_active,
+                        block_clients_ipv6,
+                    ) {
+                        let empty = crate::dns::build_empty_noerror_response(payload);
+                        let resp_ip = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &empty);
+                        if send_reply_ipv4(origin, utun_fd, bpf_fd, &resp_ip, metrics) {
+                            metrics.dns_intercepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                }
+            }
             if pending_dns.len() < 256 {
                 if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
                     let _ = sock.set_nonblocking(true);
@@ -1214,7 +1290,13 @@ fn handle_ipv4_packet(
                     }
                 }
             }
-        } else if dst_port == 443 && block_quic {
+        } else if dst_port == 443
+            && should_block_quic_for_origin(
+                matches!(origin, PacketOrigin::HotspotBpf { .. }),
+                block_quic,
+                antidpi_clients_enabled,
+            )
+        {
             // Block QUIC/HTTP3 (UDP/443) so clients fall back cleanly to TCP/TLS with Anti-DPI
             if let Some(icmp_err) = build_icmp_port_unreachable(dst_ip, src_ip, ip_pkt) {
                 let _ = send_reply_ipv4(origin, utun_fd, bpf_fd, &icmp_err, metrics);
@@ -1281,6 +1363,8 @@ fn run_utun_loop(
     hotspot_subnet: Option<Ipv4Subnet>,
     mut hotspot_gw_mac: Option<[u8; 6]>,
     hotspot_router_active: bool,
+    block_clients_ipv6: bool,
+    antidpi_clients_enabled: bool,
     utun_cfg: &UtunConfig,
     uplink_iface: &str,
     dns_enabled: bool,
@@ -1310,6 +1394,7 @@ fn run_utun_loop(
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
     let mut arp_table: HashMap<Ipv4Addr, [u8; 6]> = HashMap::new();
     let mut last_gc = Instant::now();
+    let mut last_fwd_check = Instant::now();
     let mut seq_seed: u32 = 0x1020_3040;
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -1335,6 +1420,11 @@ fn run_utun_loop(
                                             metrics
                                                 .hotspot_clients_learned
                                                 .store(arp_table.len(), Ordering::Relaxed);
+                                        }
+                                    }
+                                    BpfFrame::Ipv6 { src_mac } => {
+                                        if hotspot_gw_mac != Some(src_mac) {
+                                            metrics.ipv6_dropped.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                     BpfFrame::Ipv4 {
@@ -1390,6 +1480,30 @@ fn run_utun_loop(
                                                         .min(udp.len());
                                                     if dst_port == 53 && udp_len >= 20 {
                                                         let payload = &udp[8..udp_len];
+                                                        // Synchronously strip AAAA (28) & HTTPS/SVCB (65/64) for hotspot clients
+                                                        // (<0.05ms, beats iOS mDNSResponder and fixes 127.0.0.1 peer misclassification)
+                                                        if let Some(q) = crate::dns::parse_dns_question(payload) {
+                                                            if should_strip_hotspot_dns_qtype(
+                                                                q.qtype,
+                                                                hotspot_router_active,
+                                                                block_clients_ipv6,
+                                                            ) {
+                                                                let empty = crate::dns::build_empty_noerror_response(payload);
+                                                                let resp_ip = build_ipv4_udp_packet(
+                                                                    dst_ip,
+                                                                    dst_port,
+                                                                    src_ip,
+                                                                    src_port,
+                                                                    &empty,
+                                                                );
+                                                                if send_reply_ipv4(origin, fd, bpf_fd, &resp_ip, metrics) {
+                                                                    metrics
+                                                                        .dns_intercepted
+                                                                        .fetch_add(1, Ordering::Relaxed);
+                                                                }
+                                                                continue;
+                                                            }
+                                                        }
                                                         // Only use legacy SNI DNS spoofing when Path-2 router is NOT active
                                                         if !hotspot_router_active
                                                             && hotspot_sni_enabled
@@ -1482,6 +1596,9 @@ fn run_utun_loop(
                                                     dns_port,
                                                     socks5_port,
                                                     block_quic,
+                                                    hotspot_router_active,
+                                                    block_clients_ipv6,
+                                                    antidpi_clients_enabled,
                                                     effective_mss,
                                                     iphone_ttl,
                                                     clients_ttl,
@@ -1538,6 +1655,9 @@ fn run_utun_loop(
                             dns_port,
                             socks5_port,
                             block_quic,
+                            hotspot_router_active,
+                            block_clients_ipv6,
+                            antidpi_clients_enabled,
                             effective_mss,
                             iphone_ttl,
                             clients_ttl,
@@ -1846,6 +1966,18 @@ fn run_utun_loop(
                     }
                 }
             }));
+        }
+
+        // 3b. Periodic forwarding drift guard (every 3s): if iOS InternetSharing resets
+        // net.inet.ip.forwarding or net.inet6.ip6.forwarding back to 1, re-enforce 0 while active.
+        if hotspot_router_active && last_fwd_check.elapsed() >= Duration::from_secs(3) {
+            if darwin::sysctl_get_i32("net.inet.ip.forwarding") != Some(0) {
+                let _ = darwin::sysctl_set_i32("net.inet.ip.forwarding", 0);
+            }
+            if darwin::sysctl_get_i32("net.inet6.ip6.forwarding") != Some(0) {
+                let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
+            }
+            last_fwd_check = Instant::now();
         }
 
         // 4. Periodic GC of idle UDP and TCP sessions
@@ -2216,6 +2348,9 @@ pub enum BpfFrame<'a> {
         src_mac: [u8; 6],
         ip_pkt: &'a [u8],
     },
+    Ipv6 {
+        src_mac: [u8; 6],
+    },
 }
 
 /// Parses all Darwin `struct bpf_hdr` Ethernet records in `buf` (ARP + IPv4), respecting 4-byte BPF_WORDALIGN.
@@ -2246,6 +2381,8 @@ pub fn parse_bpf_frames<'a>(buf: &'a [u8]) -> Vec<BpfFrame<'a>> {
                     src_mac,
                     ip_pkt: &frame[14..],
                 });
+            } else if ethertype == 0x86dd && frame.len() >= 14 + 40 {
+                frames.push(BpfFrame::Ipv6 { src_mac });
             } else if ethertype == 0x0806 && frame.len() >= 14 + 28 {
                 let arp = &frame[14..];
                 let htype = u16::from_be_bytes([arp[0], arp[1]]);
@@ -2590,6 +2727,56 @@ mod tests {
         assert!(Path::new(&tmp).exists());
         assert!(recover_forwarding_if_dirty_paths(&[tmp.as_str()]));
         assert!(!Path::new(&tmp).exists());
+    }
+
+
+    #[test]
+    fn hotspot_dns_strips_aaaa_and_https_svcb_but_preserves_a() {
+        // When Path-2 hotspot router is active, AAAA (28), SVCB (64), HTTPS (65) MUST be stripped
+        // even if old config had clients_ipv6_enabled = true (block_clients_ipv6 = false)
+        assert!(should_strip_hotspot_dns_qtype(28, true, false));
+        assert!(should_strip_hotspot_dns_qtype(64, true, false));
+        assert!(should_strip_hotspot_dns_qtype(65, true, false));
+        // A (1) and TXT (16) MUST NOT be stripped
+        assert!(!should_strip_hotspot_dns_qtype(1, true, true));
+        assert!(!should_strip_hotspot_dns_qtype(16, true, true));
+        // When both router and client IPv6 block are off, nothing is stripped
+        assert!(!should_strip_hotspot_dns_qtype(28, false, false));
+    }
+
+    #[test]
+    fn quic_blocking_preserves_phone_setting_and_protects_hotspot_antidpi() {
+        // Phone (utun) strictly follows block_quic (unchanged behavior)
+        assert!(!should_block_quic_for_origin(false, false, true));
+        assert!(should_block_quic_for_origin(false, true, false));
+        // Hotspot client blocks QUIC if block_quic OR antidpi_clients_enabled is true
+        assert!(should_block_quic_for_origin(true, false, true));
+        assert!(should_block_quic_for_origin(true, true, false));
+        assert!(!should_block_quic_for_origin(true, false, false));
+    }
+
+    #[test]
+    fn bpf_frame_parser_counts_ipv6_frames() {
+        let gw_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
+        let client_mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let mut eth_v6 = Vec::with_capacity(54);
+        eth_v6.extend_from_slice(&gw_mac);
+        eth_v6.extend_from_slice(&client_mac);
+        eth_v6.extend_from_slice(&[0x86, 0xdd]);
+        eth_v6.extend_from_slice(&[0x60; 40]);
+
+        let mut bpf_buf = Vec::new();
+        let mut hdr = [0u8; 18];
+        let cap = (eth_v6.len() as u32).to_ne_bytes();
+        hdr[8..12].copy_from_slice(&cap);
+        hdr[12..16].copy_from_slice(&cap);
+        hdr[16..18].copy_from_slice(&(18u16).to_ne_bytes());
+        bpf_buf.extend_from_slice(&hdr);
+        bpf_buf.extend_from_slice(&eth_v6);
+
+        let parsed = parse_bpf_frames(&bpf_buf);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0], BpfFrame::Ipv6 { src_mac: client_mac });
     }
 
 }

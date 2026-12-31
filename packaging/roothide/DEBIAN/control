@@ -1,8 +1,8 @@
 Package: com.cellularcurse.ios
 Name: Cellular Curse
-Version: 2.7.0~path2beta1
+Version: 2.7.0~path2beta2
 Architecture: iphoneos-arm64e
-Description: Cellular Curse v2.7.0~path2beta1 — Surgical Anti-DPI, Shared Parallel DNS Cache, NAT Type 2 UDP Cone, Pure Rust Darwin utun L3, Hotspot BPF DNS, Smart DoT/DoH & Real IPv6 Lockdown (RootHide)
+Description: Cellular Curse v2.7.0~path2beta2 — Surgical Anti-DPI, Shared Parallel DNS Cache, NAT Type 2 UDP Cone, Pure Rust Darwin utun L3, Hotspot BPF DNS, Smart DoT/DoH & Real IPv6 Lockdown (RootHide)
 Maintainer: Cellular Curse <dev@cellularcurse.local>
 Author: Cellular Curse
 Section: Networking

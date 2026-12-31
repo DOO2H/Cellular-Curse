@@ -6,7 +6,7 @@ DIST_DIR="$ROOT_DIR/dist"
 STAGE_DIR="$ROOT_DIR/build-stage"
 PKG_ROOT_SRC="$ROOT_DIR/packaging/rootless"
 PKG_NAME="com.cellularcurse.ios"
-PKG_VER="2.7.0~path2beta1"
+PKG_VER="2.7.0~path2beta2"
 NO_ENCRYPTED_DNS=0
 
 if [[ "${1:-}" == "--no-encrypted-dns" ]]; then
