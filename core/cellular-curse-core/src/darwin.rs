@@ -1288,7 +1288,7 @@ pub fn poll_read_fds(fds: &[i32], timeout_ms: i32) -> i32 {
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub fn sc_copy_dns_servers_text() -> String {
     let mut buf = vec![0u8; 8192];
-    let n = unsafe { np_sc_copy_dns_servers(buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    let n = unsafe { np_sc_copy_dns_servers(buf.as_mut_ptr() as *mut std::os::raw::c_char, buf.len()) };
     if n <= 0 {
         return String::new();
     }
@@ -1298,5 +1298,5 @@ pub fn sc_copy_dns_servers_text() -> String {
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 extern "C" {
-    fn np_sc_copy_dns_servers(buf: *mut c_char, buf_len: usize) -> i32;
+    fn np_sc_copy_dns_servers(buf: *mut std::os::raw::c_char, buf_len: usize) -> i32;
 }

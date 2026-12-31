@@ -4913,7 +4913,6 @@ resolver #1
 }
 
 
-#[cfg(target_os = "linux")]
 fn publish_smol_flow_diag(
     smol_sessions: &mut HashMap<FlowKey, SmolTcpFlow<PacketOrigin>>,
     last: &mut Instant,
@@ -4933,6 +4932,7 @@ fn publish_smol_flow_diag(
     crate::tcp_stack::publish_smoltcp_flows(diags, smol_sessions.len());
 }
 
+#[cfg(target_os = "linux")]
 pub mod linux_e2e {
     use super::*;
     use std::os::unix::io::RawFd;
