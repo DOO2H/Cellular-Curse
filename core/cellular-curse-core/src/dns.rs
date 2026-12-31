@@ -467,53 +467,114 @@ async fn connect_dns_tcp_bound(addr_str: &str, uplink: &str, ipv6_only: bool) ->
     None
 }
 
-/// RFC 7858 DNS-over-TLS (DoT) using rustls + tokio-rustls + webpki-roots.
+/// Persistent idle DoT TLS connection pool (up to 4 keep-alive streams per (server, sni), 45s idle TTL).
+/// Streams are popped before I/O and pushed back after completion so the lock is never held across `.await`.
+#[cfg(feature = "encrypted-dns")]
+type DotTlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+#[cfg(feature = "encrypted-dns")]
+static DOT_POOL: OnceLock<std::sync::Mutex<HashMap<(String, String), Vec<(DotTlsStream, Instant)>>>> =
+    OnceLock::new();
+
+#[cfg(feature = "encrypted-dns")]
+fn dot_pool() -> &'static std::sync::Mutex<HashMap<(String, String), Vec<(DotTlsStream, Instant)>>> {
+    DOT_POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "encrypted-dns")]
+fn pop_pooled_dot(server_addr: &str, sni: &str) -> Option<DotTlsStream> {
+    let mut guard = dot_pool().lock().ok()?;
+    let list = guard.get_mut(&(server_addr.to_string(), sni.to_string()))?;
+    let now = Instant::now();
+    while let Some((stream, last_used)) = list.pop() {
+        if now.saturating_duration_since(last_used) < Duration::from_secs(45) {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "encrypted-dns")]
+fn push_pooled_dot(server_addr: &str, sni: &str, stream: DotTlsStream) {
+    if let Ok(mut guard) = dot_pool().lock() {
+        let entry = guard
+            .entry((server_addr.to_string(), sni.to_string()))
+            .or_default();
+        if entry.len() < 4 {
+            entry.push((stream, Instant::now()));
+        }
+    }
+}
+
+#[cfg(feature = "encrypted-dns")]
+async fn exchange_dot_on_stream(tls: &mut DotTlsStream, query: &[u8]) -> Option<Vec<u8>> {
+    let len_prefix = (query.len() as u16).to_be_bytes();
+    tls.write_all(&len_prefix).await.ok()?;
+    tls.write_all(query).await.ok()?;
+    tls.flush().await.ok()?;
+
+    let mut resp_len_buf = [0u8; 2];
+    tls.read_exact(&mut resp_len_buf).await.ok()?;
+    let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
+    if !(12..=16384).contains(&resp_len) {
+        return None;
+    }
+    let mut resp = vec![0u8; resp_len];
+    tls.read_exact(&mut resp).await.ok()?;
+    Some(resp)
+}
+
+/// RFC 7858 DNS-over-TLS (DoT) using rustls + tokio-rustls + webpki-roots with persistent connection pooling.
 #[cfg(feature = "encrypted-dns")]
 async fn forward_dot(query: &[u8], server_addr: &str, sni: &str) -> Option<Vec<u8>> {
     if query.len() > u16::MAX as usize || server_addr.trim().is_empty() {
         return None;
     }
-    let tls_cfg = build_rustls_client_config(vec![b"dot".to_vec()])?;
-    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let addr_key = server_addr.trim();
     let server_name_str = if sni.trim().is_empty() {
-        server_addr
+        addr_key
             .rsplit_once(':')
             .map(|(h, _)| h)
-            .unwrap_or(server_addr)
+            .unwrap_or(addr_key)
     } else {
         sni.trim()
     };
+
+    // 1. Fast path: reuse an existing pooled keep-alive TLS stream (~15ms vs ~300ms full handshake)
+    if let Some(mut pooled) = pop_pooled_dot(addr_key, server_name_str) {
+        if let Ok(Some(resp)) =
+            tokio::time::timeout(Duration::from_millis(2500), exchange_dot_on_stream(&mut pooled, query)).await
+        {
+            push_pooled_dot(addr_key, server_name_str, pooled);
+            return Some(resp);
+        }
+        // Stale/closed pooled stream: drop and transparently reconnect below
+    }
+
+    // 2. Cold path: open a fresh TCP+TLS 1.3 connection and save it in the pool on success
+    let tls_cfg = build_rustls_client_config(vec![b"dot".to_vec()])?;
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
     let server_name =
         tokio_rustls::rustls::pki_types::ServerName::try_from(server_name_str.to_string()).ok()?;
 
     let io_future = async {
         let uplink_if = darwin::cached_uplink_iface();
         let has_uplink = !uplink_if.is_empty() && uplink_if != "lo0";
-        let tcp = match connect_dns_tcp_bound(server_addr.trim(), &uplink_if, false).await {
+        let tcp = match connect_dns_tcp_bound(addr_key, &uplink_if, false).await {
             Some(s) => s,
-            None => connect_dns_tcp_bound(server_addr.trim(), "", has_uplink).await?,
+            None => connect_dns_tcp_bound(addr_key, "", has_uplink).await?,
         };
         let mut tls = connector.connect(server_name, tcp).await.ok()?;
-        let len_prefix = (query.len() as u16).to_be_bytes();
-        tls.write_all(&len_prefix).await.ok()?;
-        tls.write_all(query).await.ok()?;
-        tls.flush().await.ok()?;
-
-        let mut resp_len_buf = [0u8; 2];
-        tls.read_exact(&mut resp_len_buf).await.ok()?;
-        let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
-        if !(12..=16384).contains(&resp_len) {
-            return None;
-        }
-        let mut resp = vec![0u8; resp_len];
-        tls.read_exact(&mut resp).await.ok()?;
-        Some(resp)
+        let resp = exchange_dot_on_stream(&mut tls, query).await?;
+        Some((tls, resp))
     };
 
-    tokio::time::timeout(Duration::from_millis(3500), io_future)
+    let (tls, resp) = tokio::time::timeout(Duration::from_millis(3500), io_future)
         .await
         .ok()
-        .flatten()
+        .flatten()?;
+    push_pooled_dot(addr_key, server_name_str, tls);
+    Some(resp)
 }
 
 /// RFC 8484 DNS-over-HTTPS (DoH POST application/dns-message) using rustls + tokio-rustls.
