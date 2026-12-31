@@ -233,6 +233,7 @@ struct UtunConfig: Codable, Equatable {
     var hotspot_router_enabled: Bool
     var hotspot_smoltcp_enabled: Bool
     var utun_smoltcp_enabled: Bool
+    var low_latency_while_downloading: Bool
 
     init(
         enabled: Bool = false,
@@ -245,7 +246,8 @@ struct UtunConfig: Codable, Equatable {
         drop_ipv6_in_tunnel: Bool = false,
         hotspot_router_enabled: Bool = true,
         hotspot_smoltcp_enabled: Bool = true,
-        utun_smoltcp_enabled: Bool = false
+        utun_smoltcp_enabled: Bool = false,
+        low_latency_while_downloading: Bool = false
     ) {
         self.enabled = enabled
         self.tunnel_ip = tunnel_ip
@@ -258,6 +260,7 @@ struct UtunConfig: Codable, Equatable {
         self.hotspot_router_enabled = hotspot_router_enabled
         self.hotspot_smoltcp_enabled = hotspot_smoltcp_enabled
         self.utun_smoltcp_enabled = utun_smoltcp_enabled
+        self.low_latency_while_downloading = low_latency_while_downloading
     }
 
     init(from decoder: Decoder) throws {
@@ -273,6 +276,7 @@ struct UtunConfig: Codable, Equatable {
         hotspot_router_enabled = try c.decodeIfPresent(Bool.self, forKey: .hotspot_router_enabled) ?? true
         hotspot_smoltcp_enabled = try c.decodeIfPresent(Bool.self, forKey: .hotspot_smoltcp_enabled) ?? true
         utun_smoltcp_enabled = try c.decodeIfPresent(Bool.self, forKey: .utun_smoltcp_enabled) ?? false
+        low_latency_while_downloading = try c.decodeIfPresent(Bool.self, forKey: .low_latency_while_downloading) ?? false
     }
 }
 
@@ -832,6 +836,8 @@ struct GameFlowView: Codable, Equatable, Identifiable {
     var country_ar: String
     var packets: UInt64
     var bytes: UInt64
+    var bytes_up: UInt64?
+    var bytes_down: UInt64?
     var latency_ms: Double?
     var blocked: Bool
 }

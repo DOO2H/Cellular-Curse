@@ -297,6 +297,7 @@ th{color:var(--muted);font-weight:700;background:rgba(9,17,34,.6)}
         <div class="row"><label>إسقاط حزم IPv6 داخل النفق</label><input type="checkbox" id="utun_drop_v6"></div>
         <div class="row"><label>راوتر الهوتسبوت بمساحة المستخدم (Path-2 على bridge100)<div class="sub">يُمرّر جميع أجهزة الهوتسبوت عبر المحرك الكامل (Anti-DPI/DNS/TTL/التشويش/الحدود) بدون pfctl مع استعادة آمنة لـ ip.forwarding</div></label><input type="checkbox" id="utun_hotspot_router"></div>
         <div class="row"><label>محرك TCP الذكي للهوتسبوت (smoltcp — سرعة تحميل قصوى)<div class="sub">Window Scaling + إعادة إرسال ذكية + Cubic للـ PlayStation و iPad (عطّله للرجوع فوراً للجسر القديم)</div></label><input type="checkbox" id="utun_hotspot_smoltcp"></div>
+        <div class="row"><label>بنق منخفض أثناء التحميل<div class="sub">اختياري، مطفأ افتراضياً. عند التفعيل يحدّ البيانات غير المؤكدة نحو العملاء بحجم يقارب BDP لتقليل ارتفاع البنق أثناء التحميل. الوضع الافتراضي يبقي أقصى سرعة تحميل. يُحفظ في config.toml ولا تغيّره الإعدادات المسبقة.</div></label><input type="checkbox" id="utun_low_latency"></div>
         <div class="row"><label>محرك TCP الذكي للآيفون (smoltcp — اختياري)<div class="sub">اختياري لمسار utun على الآيفون نفسه (مُعطّل افتراضياً لأن مسار الآيفون سريع أصلاً)</div></label><input type="checkbox" id="utun_iphone_smoltcp"></div>
         <div class="row"><label>إحصاءات النفق الحية</label><span class="mono sub" id="utunStats">—</span></div>
         <div class="row"><label>DNS محلي لخوادم التنزيل القريبة (PlayStation / Fortnite)<div class="sub">يحل نطاقات تنزيل Sony وEpic عبر DNS شركة الاتصالات ليختار الـ CDN أقرب خادم (الرياض/الدمام أو كاش المشغّل). عند التعذر يرجع إلى DNS المشفّر المعتاد. يمر عبر AdBlock كالمعتاد.</div></label><input type="checkbox" id="local_cdn_dns_enabled"></div>
@@ -503,6 +504,7 @@ function hydrateForm(cfg){
   document.getElementById('utun_drop_v6').checked=!!ut.drop_ipv6_in_tunnel;
   document.getElementById('utun_hotspot_router').checked=ut.hotspot_router_enabled!==false;
   document.getElementById('utun_hotspot_smoltcp').checked=ut.hotspot_smoltcp_enabled!==false;
+  document.getElementById('utun_low_latency').checked=!!ut.low_latency_while_downloading;
   const dnsc=cfg.dns||{};
   document.getElementById('local_cdn_dns_enabled').checked=dnsc.local_cdn_dns_enabled!==false;
   document.getElementById('local_dns_domains').value=(dnsc.local_dns_domains||[]).join(', ');
@@ -805,7 +807,8 @@ async function applyConfig(){
     drop_ipv6_in_tunnel:document.getElementById('utun_drop_v6').checked,
     hotspot_router_enabled:document.getElementById('utun_hotspot_router').checked,
     hotspot_smoltcp_enabled:document.getElementById('utun_hotspot_smoltcp').checked,
-    utun_smoltcp_enabled:document.getElementById('utun_iphone_smoltcp').checked
+    utun_smoltcp_enabled:document.getElementById('utun_iphone_smoltcp').checked,
+    low_latency_while_downloading:document.getElementById('utun_low_latency').checked
   };
   currentCfg.dns=currentCfg.dns||{};
   currentCfg.dns.local_cdn_dns_enabled=document.getElementById('local_cdn_dns_enabled').checked;

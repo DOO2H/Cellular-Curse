@@ -516,6 +516,7 @@ mod linux_impl {
             cmd.arg(a);
         }
         if let Ok(kb) = std::env::var("CELLULAR_CURSE_SMOLTCP_TX_KB") { cmd.env("CELLULAR_CURSE_SMOLTCP_TX_KB", kb); }
+        if let Ok(v) = std::env::var("CELLULAR_CURSE_LOW_LATENCY") { cmd.env("CELLULAR_CURSE_LOW_LATENCY", v); }
         if let Some(cc) = env_cc {
             cmd.env("CELLULAR_CURSE_SMOLTCP_CC", cc);
         }
@@ -579,9 +580,15 @@ mod linux_impl {
             None
         };
 
-        let dl_cmd = format!(
-            "python3 /workspace/cc-path2/scripts/parallel_dl.py 'http://10.200.0.2/PS4UPDATE.PUP' 8 {secs} {idle}\n"
-        );
+        let dl_cmd = if std::env::var("BENCH_PING").ok().as_deref() == Some("1") {
+            format!(
+                "(python3 /workspace/cc-path2/scripts/parallel_dl.py 'http://10.200.0.2/PS4UPDATE.PUP' 8 {secs} {idle} > /tmp/cc-bench-dl.txt 2>&1 & python3 /tmp/lat_probe.py; wait; cat /tmp/cc-bench-dl.txt)\n"
+            )
+        } else {
+            format!(
+                "python3 /workspace/cc-path2/scripts/parallel_dl.py 'http://10.200.0.2/PS4UPDATE.PUP' 8 {secs} {idle}\n"
+            )
+        };
         cli_sock.write_all(dl_cmd.as_bytes()).unwrap();
         let mut br = BufReader::new(cli_sock.try_clone().unwrap());
         let mut res_line = String::new();
@@ -654,6 +661,22 @@ mod linux_impl {
                 if !d.is_empty() {
                     println!("  DIAG({cc}): {}", &d[..d.len().min(320)]);
                 }
+            }
+        } else if mode == "soak" {
+            println!("=== SOAK: wifi-3ms-0.5pct + wan-40ms (8 bulk) ({secs}s) TOOL ===");
+            let (tool, diag) = run_one(&exe, &daemon_bin, &cfg_path, true, "none", 1500, 5000, 20000, secs, 0);
+            println!("TOOL   : {tool}");
+            if !diag.is_empty() {
+                println!("DIAG   : {}", &diag[..diag.len().min(500)]);
+            }
+        } else if mode == "one" {
+            println!("=== ONE: wifi-3ms-0.5pct + wan-40ms (8 bulk) ({secs}s) ===");
+            let (dir, _) = run_one(&exe, &daemon_bin, &cfg_path, false, "none", 1500, 5000, 20000, secs, 0);
+            println!("DIRECT : {dir}");
+            let (tool, diag) = run_one(&exe, &daemon_bin, &cfg_path, true, "none", 1500, 5000, 20000, secs, 0);
+            println!("TOOL   : {tool}");
+            if !diag.is_empty() {
+                println!("DIAG   : {}", &diag[..diag.len().min(500)]);
             }
         } else {
             let scenarios = [

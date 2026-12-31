@@ -26,6 +26,29 @@ const MAX_UPSTREAM_PUMP_PER_TICK: usize = 256 * 1024;
 /// Idle timeout for established/closing flows before forced cleanup (seconds).
 pub const SMOLTCP_SESSION_IDLE_SECS: u64 = 90;
 
+static LOW_LATENCY_WHILE_DOWNLOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_low_latency_while_downloading(on: bool) {
+    LOW_LATENCY_WHILE_DOWNLOADING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn low_latency_while_downloading() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let forced = *ENV.get_or_init(|| {
+        matches!(
+            std::env::var("CELLULAR_CURSE_LOW_LATENCY").unwrap_or_default().trim(),
+            "1" | "true" | "on"
+        )
+    });
+    forced || LOW_LATENCY_WHILE_DOWNLOADING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn low_latency_bdp_bytes(rtt_ms: u32) -> usize {
+    let rtt = rtt_ms.max(3) as u64;
+    let bdp = 14_000u64.saturating_mul(rtt);
+    (bdp as usize).max(32 * 1024)
+}
+
 fn selected_congestion_control() -> CongestionControl {
     static CC: std::sync::OnceLock<CongestionControl> = std::sync::OnceLock::new();
     *CC.get_or_init(|| {
@@ -724,7 +747,12 @@ impl<O: Copy> SmolTcpFlow<O> {
                         if !socket.can_send() {
                             0
                         } else {
-                            socket.send_capacity().saturating_sub(socket.send_queue())
+                            let mut free = socket.send_capacity().saturating_sub(socket.send_queue());
+                            if low_latency_while_downloading() {
+                                let cap = low_latency_bdp_bytes(self.rtt_ms);
+                                free = free.min(cap.saturating_sub(socket.send_queue()));
+                            }
+                            free
                         }
                     };
                     if free_space == 0 {

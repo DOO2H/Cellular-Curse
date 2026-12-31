@@ -687,6 +687,7 @@ struct ContentView: View {
                         Toggle("راوتر الهوتسبوت بمساحة المستخدم (Path-2)", isOn: cfgBinding.utun.hotspot_router_enabled)
                         Toggle("محرك TCP الذكي للهوتسبوت (smoltcp)", isOn: cfgBinding.utun.hotspot_smoltcp_enabled)
                         Toggle("محرك TCP الذكي للآيفون (اختياري)", isOn: cfgBinding.utun.utun_smoltcp_enabled)
+                        Toggle("بنق منخفض أثناء التحميل", isOn: cfgBinding.utun.low_latency_while_downloading)
                         HStack {
                             Text("عنوان النفق")
                             Spacer()

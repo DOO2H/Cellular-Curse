@@ -233,6 +233,7 @@ async fn main() {
     adblock::init_global_adblock(&cfg);
     cellular_curse_core::local_cdn::update_policy(&cfg);
     cellular_curse_core::game_servers::apply_config(&cfg);
+    cellular_curse_core::tcp_stack::set_low_latency_while_downloading(cfg.utun.low_latency_while_downloading);
 
     let caps = darwin::probe_capabilities();
     if cfg.performance.anti_lockscreen_throttle {
@@ -573,6 +574,7 @@ async fn main() {
                 let latest = ctx_sync.config.read().await.clone();
                 cellular_curse_core::local_cdn::update_policy(&latest);
                 cellular_curse_core::game_servers::apply_config(&latest);
+                cellular_curse_core::tcp_stack::set_low_latency_while_downloading(latest.utun.low_latency_while_downloading);
                 *cfg_sync.write().await = latest;
             }
         });
@@ -2939,6 +2941,7 @@ async fn handle_api_client(
                 adblock::sync_global_adblock_config(&new_cfg);
                 cellular_curse_core::local_cdn::update_policy(&new_cfg);
                 cellular_curse_core::game_servers::apply_config(&new_cfg);
+                cellular_curse_core::tcp_stack::set_low_latency_while_downloading(new_cfg.utun.low_latency_while_downloading);
 
                 let _ = dns::flush_dns_cache();
                 let caps = ctx.caps.read().await.clone();
@@ -3360,6 +3363,7 @@ async fn handle_api_client(
                         *ctx.config.write().await = new_cfg.clone();
                         cellular_curse_core::local_cdn::update_policy(&new_cfg);
                 cellular_curse_core::game_servers::apply_config(&new_cfg);
+                cellular_curse_core::tcp_stack::set_low_latency_while_downloading(new_cfg.utun.low_latency_while_downloading);
 
                         let caps = ctx.caps.read().await.clone();
                         let rt = apply_darwin_runtime_state(&new_cfg, &caps);

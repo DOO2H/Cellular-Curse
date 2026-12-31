@@ -367,6 +367,9 @@ pub struct UtunConfig {
     /// Optional smoltcp userspace TCP engine for the iPhone's own utun IPv4 TCP path (default false).
     #[serde(default)]
     pub utun_smoltcp_enabled: bool,
+    /// Optional low-latency-while-downloading. Default false keeps max throughput.
+    #[serde(default)]
+    pub low_latency_while_downloading: bool,
 }
 
 impl Default for UtunConfig {
@@ -383,6 +386,7 @@ impl Default for UtunConfig {
             hotspot_router_enabled: true,
             hotspot_smoltcp_enabled: true,
             utun_smoltcp_enabled: false,
+            low_latency_while_downloading: false,
         }
     }
 }
