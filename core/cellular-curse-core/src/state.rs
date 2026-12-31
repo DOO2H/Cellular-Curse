@@ -146,6 +146,18 @@ pub struct UtunStatus {
     pub ip_forwarding_disabled: bool,
     #[serde(default)]
     pub panics_recovered: u64,
+    #[serde(default)]
+    pub dns_v4_gw_armed: bool,
+    #[serde(default)]
+    pub dns_v6_ll_armed: bool,
+    #[serde(default)]
+    pub dns_v4_sink_armed: bool,
+    #[serde(default)]
+    pub dns_v6_sink_armed: bool,
+    #[serde(default)]
+    pub utun_v6_dns_routes: usize,
+    #[serde(default)]
+    pub rss_kb: u64,
     pub last_error: String,
 }
 

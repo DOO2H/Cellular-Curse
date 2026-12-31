@@ -95,6 +95,11 @@ pub struct UtunMetrics {
     pub hotspot_clients_learned: AtomicUsize,
     pub ip_forwarding_disabled: AtomicBool,
     pub panics_recovered: AtomicU64,
+    pub dns_v4_gw_armed: AtomicBool,
+    pub dns_v6_ll_armed: AtomicBool,
+    pub dns_v4_sink_armed: AtomicBool,
+    pub dns_v6_sink_armed: AtomicBool,
+    pub utun_v6_dns_routes: AtomicUsize,
 }
 
 impl UtunMetrics {
@@ -132,6 +137,12 @@ impl UtunMetrics {
             hotspot_clients_learned: self.hotspot_clients_learned.load(Ordering::Relaxed),
             ip_forwarding_disabled: self.ip_forwarding_disabled.load(Ordering::Relaxed),
             panics_recovered: self.panics_recovered.load(Ordering::Relaxed),
+            dns_v4_gw_armed: self.dns_v4_gw_armed.load(Ordering::Relaxed),
+            dns_v6_ll_armed: self.dns_v6_ll_armed.load(Ordering::Relaxed),
+            dns_v4_sink_armed: self.dns_v4_sink_armed.load(Ordering::Relaxed),
+            dns_v6_sink_armed: self.dns_v6_sink_armed.load(Ordering::Relaxed),
+            utun_v6_dns_routes: self.utun_v6_dns_routes.load(Ordering::Relaxed),
+            rss_kb: darwin::process_rss_kb(),
             last_error: last_error.to_string(),
         }
     }
@@ -814,6 +825,11 @@ pub fn start_utun_tunnel(
     } else {
         -1
     };
+    metrics.dns_v4_gw_armed.store(bpf_fd >= 0 && hotspot_gw_ip.is_some() && cfg.dns.enabled, Ordering::Relaxed);
+    metrics.dns_v6_ll_armed.store(bpf_fd >= 0 && cfg.dns.enabled, Ordering::Relaxed);
+    metrics.dns_v4_sink_armed.store(gw_dns_sink_fd >= 0, Ordering::Relaxed);
+    metrics.dns_v6_sink_armed.store(gw_dns_sink_v6_fd >= 0, Ordering::Relaxed);
+    metrics.utun_v6_dns_routes.store(v6_dns_routes.len(), Ordering::Relaxed);
     let flag_for_err = forwarding_flag_path.clone();
     let v6_dns_for_err = v6_dns_routes.clone();
     let hs_if_for_err = hs_if_name.clone();
@@ -821,7 +837,7 @@ pub fn start_utun_tunnel(
     let jh = std::thread::Builder::new()
         .name(format!("cc-utun-{ifname}"))
         .spawn(move || {
-            let guard = TunnelResourceGuard {
+            let mut guard = TunnelResourceGuard {
                 fd,
                 bpf_fd,
                 gw_dns_sink_fd,
@@ -834,10 +850,7 @@ pub fn start_utun_tunnel(
                 forwarding_flag_path,
             };
             run_utun_loop(
-                guard.fd,
-                guard.bpf_fd,
-                guard.gw_dns_sink_fd,
-                guard.gw_dns_sink_v6_fd,
+                &mut guard,
                 bpf_buflen,
                 hotspot_gw_ip,
                 hotspot_subnet,
@@ -1845,15 +1858,12 @@ fn handle_ipv4_packet(
 
 #[allow(clippy::too_many_arguments)]
 fn run_utun_loop(
-    fd: i32,
-    bpf_fd: i32,
-    gw_dns_sink_fd: i32,
-    gw_dns_sink_v6_fd: i32,
-    bpf_buflen: usize,
-    hotspot_gw_ip: Option<Ipv4Addr>,
-    hotspot_subnet: Option<Ipv4Subnet>,
+    guard: &mut TunnelResourceGuard,
+    mut bpf_buflen: usize,
+    mut hotspot_gw_ip: Option<Ipv4Addr>,
+    mut hotspot_subnet: Option<Ipv4Subnet>,
     mut hotspot_gw_mac: Option<[u8; 6]>,
-    hotspot_router_active: bool,
+    mut hotspot_router_active: bool,
     block_clients_ipv6: bool,
     antidpi_clients_enabled: bool,
     utun_cfg: &UtunConfig,
@@ -1873,11 +1883,8 @@ fn run_utun_loop(
     stop_flag: &AtomicBool,
 ) {
     let mut rx_buf = vec![0u8; (utun_cfg.mtu as usize).max(1500) + 128];
-    let mut bpf_buf = if bpf_fd >= 0 {
-        vec![0u8; bpf_buflen.max(32768)]
-    } else {
-        Vec::new()
-    };
+    let fd = guard.fd;
+    let mut bpf_buf = vec![0u8; bpf_buflen.max(32768)];
     let mut udp_rx_buf = vec![0u8; 4096];
     let mut tcp_rx_buf = vec![0u8; (effective_mss as usize).clamp(536, 1460)];
     let mut udp_sessions: HashMap<ClientUdpKey, UdpNatSession> = HashMap::new();
@@ -1894,10 +1901,11 @@ fn run_utun_loop(
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut did_work = false;
+        let bpf_fd = guard.bpf_fd;
 
-        // 0a. Drain best-effort 172.20.10.1:53 sink socket (if bound) so XNU does not deliver
+        // 0a. Drain best-effort 172.20.10.1:53 and fe80::...:53 sink sockets (if bound) so XNU does not deliver
         // unicast hotspot DNS queries to mDNSResponder (prevents duplicate NXDOMAIN replies).
-        for sink_fd in [gw_dns_sink_fd, gw_dns_sink_v6_fd] {
+        for sink_fd in [guard.gw_dns_sink_fd, guard.gw_dns_sink_v6_fd] {
             if sink_fd >= 0 {
                 for _ in 0..16 {
                     match darwin::bpf_read(sink_fd, &mut udp_rx_buf) {
@@ -2832,15 +2840,102 @@ fn run_utun_loop(
             }));
         }
 
-        // 3b. Periodic forwarding drift guard (every 3s): if iOS InternetSharing resets
-        // net.inet.ip.forwarding or net.inet6.ip6.forwarding back to 1, re-enforce 0 while active.
-        if hotspot_router_active && last_fwd_check.elapsed() >= Duration::from_secs(3) {
-            if darwin::sysctl_get_i32("net.inet.ip.forwarding") != Some(0) {
-                let _ = darwin::sysctl_set_i32("net.inet.ip.forwarding", 0);
+        // 3b. Periodic idempotent hotspot hot-attach, sink re-bind & forwarding drift guard (every 3s):
+        // works regardless of whether Personal Hotspot comes up before or after the daemon starts/restarts.
+        if last_fwd_check.elapsed() >= Duration::from_secs(3) {
+            let hs_if = guard.hotspot_if.clone();
+            let hs_cidr = darwin::interface_ipv4_cidr(&hs_if);
+            let live_gw: Option<Ipv4Addr> = hs_cidr
+                .as_ref()
+                .map(|(gw, _)| gw.clone())
+                .or_else(|| darwin::interface_ipv4_addr(&hs_if))
+                .and_then(|s| s.parse::<Ipv4Addr>().ok());
+
+            if let Some(gw) = live_gw {
+                let need_reopen = guard.bpf_fd < 0 || hotspot_gw_ip != Some(gw);
+                if need_reopen && (utun_cfg.hotspot_router_enabled || (utun_cfg.intercept_dns && dns_enabled)) {
+                    if guard.gw_dns_sink_v6_fd >= 0 {
+                        darwin::close_fd(guard.gw_dns_sink_v6_fd);
+                        guard.gw_dns_sink_v6_fd = -1;
+                    }
+                    if guard.gw_dns_sink_fd >= 0 {
+                        darwin::close_fd(guard.gw_dns_sink_fd);
+                        guard.gw_dns_sink_fd = -1;
+                    }
+                    if guard.bpf_fd >= 0 {
+                        darwin::close_fd(guard.bpf_fd);
+                        guard.bpf_fd = -1;
+                    }
+                    if let Ok((new_bfd, new_blen)) = darwin::open_bpf_iface(&hs_if) {
+                        guard.bpf_fd = new_bfd;
+                        bpf_buflen = new_blen;
+                        if bpf_buf.len() < bpf_buflen.max(32768) {
+                            bpf_buf.resize(bpf_buflen.max(32768), 0);
+                        }
+                        hotspot_gw_ip = Some(gw);
+                        hotspot_subnet = Some(
+                            hs_cidr
+                                .as_ref()
+                                .and_then(|(_, cidr)| Ipv4Subnet::parse_cidr(cidr, gw))
+                                .unwrap_or_else(|| Ipv4Subnet::from_gateway_default(gw)),
+                        );
+                        hotspot_gw_mac = darwin::interface_mac(&hs_if);
+                    }
+                }
+                if utun_cfg.hotspot_router_enabled && guard.bpf_fd >= 0 && !hotspot_router_active {
+                    if let Ok(flag_path) = disable_ip_forwarding_safely(&hs_if) {
+                        guard.forwarding_flag_path = Some(flag_path);
+                        hotspot_router_active = true;
+                        metrics.hotspot_router_active.store(true, Ordering::SeqCst);
+                        metrics.ip_forwarding_disabled.store(true, Ordering::SeqCst);
+                    }
+                }
+                if hotspot_router_active {
+                    if guard.gw_dns_sink_fd < 0 {
+                        if let Ok(sfd) = darwin::bind_udp_reuse_v4(gw, 53) {
+                            guard.gw_dns_sink_fd = sfd;
+                        }
+                    }
+                    if guard.gw_dns_sink_v6_fd < 0 {
+                        if let Ok(sfd6) = darwin::bind_udp_reuse_v6_ll(&hs_if, 53) {
+                            guard.gw_dns_sink_v6_fd = sfd6;
+                        }
+                    }
+                    if darwin::sysctl_get_i32("net.inet.ip.forwarding") != Some(0) {
+                        let _ = darwin::sysctl_set_i32("net.inet.ip.forwarding", 0);
+                    }
+                    if darwin::sysctl_get_i32("net.inet6.ip6.forwarding") != Some(0) {
+                        let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
+                    }
+                }
+            } else if guard.bpf_fd >= 0 || hotspot_router_active {
+                // Hotspot interface went down: cleanly detach so it re-arms cleanly when re-enabled
+                restore_ip_forwarding(&guard.forwarding_flag_path, &hs_if, guard.restore_clients_v6);
+                guard.forwarding_flag_path = None;
+                if guard.gw_dns_sink_v6_fd >= 0 {
+                    darwin::close_fd(guard.gw_dns_sink_v6_fd);
+                    guard.gw_dns_sink_v6_fd = -1;
+                }
+                if guard.gw_dns_sink_fd >= 0 {
+                    darwin::close_fd(guard.gw_dns_sink_fd);
+                    guard.gw_dns_sink_fd = -1;
+                }
+                if guard.bpf_fd >= 0 {
+                    darwin::close_fd(guard.bpf_fd);
+                    guard.bpf_fd = -1;
+                }
+                hotspot_router_active = false;
+                hotspot_gw_ip = None;
+                hotspot_subnet = None;
+                hotspot_gw_mac = None;
+                metrics.hotspot_router_active.store(false, Ordering::SeqCst);
+                metrics.ip_forwarding_disabled.store(false, Ordering::SeqCst);
             }
-            if darwin::sysctl_get_i32("net.inet6.ip6.forwarding") != Some(0) {
-                let _ = darwin::sysctl_set_i32("net.inet6.ip6.forwarding", 0);
-            }
+
+            metrics.dns_v4_gw_armed.store(guard.bpf_fd >= 0 && hotspot_gw_ip.is_some() && dns_enabled, Ordering::Relaxed);
+            metrics.dns_v6_ll_armed.store(guard.bpf_fd >= 0 && dns_enabled, Ordering::Relaxed);
+            metrics.dns_v4_sink_armed.store(guard.gw_dns_sink_fd >= 0, Ordering::Relaxed);
+            metrics.dns_v6_sink_armed.store(guard.gw_dns_sink_v6_fd >= 0, Ordering::Relaxed);
             last_fwd_check = Instant::now();
         }
 
