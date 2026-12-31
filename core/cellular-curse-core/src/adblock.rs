@@ -1032,18 +1032,28 @@ impl AdBlockEngine {
             if !force && file_exists && now.saturating_sub(meta.updated_unix) < max_age_secs {
                 continue;
             }
-            match fetch_list_https(
+            let tmp_dest = self.data_dir.join(format!("{}.txt.tmp", def.id));
+            let mut fetch_res = fetch_list_https(
                 def.url,
                 &cfg.dns,
                 if file_exists { Some(meta.etag.as_str()) } else { None },
-                if file_exists {
-                    Some(meta.last_modified.as_str())
-                } else {
-                    None
-                },
-                &self.data_dir.join(format!("{}.txt.tmp", def.id)),
+                if file_exists { Some(meta.last_modified.as_str()) } else { None },
+                &tmp_dest,
             )
-            .await
+            .await;
+            if fetch_res.is_err() {
+                let _ = fs::remove_file(&tmp_dest);
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                fetch_res = fetch_list_https(
+                    def.url,
+                    &cfg.dns,
+                    if file_exists { Some(meta.etag.as_str()) } else { None },
+                    if file_exists { Some(meta.last_modified.as_str()) } else { None },
+                    &tmp_dest,
+                )
+                .await;
+            }
+            match fetch_res
             {
                 Ok(FetchOutcome::NotModified) => {
                     meta.updated_unix = now;
@@ -1122,6 +1132,25 @@ fn parse_https_url(url: &str) -> Option<(String, u16, String)> {
         return None;
     }
     Some((host, port, path.to_string()))
+}
+
+fn build_list_http_request(
+    host: &str,
+    path: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> String {
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: CellularCurse/2.7\r\nAccept: text/plain, */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+    );
+    if let Some(et) = etag.filter(|s| !s.is_empty()) {
+        req.push_str(&format!("If-None-Match: {et}\r\n"));
+    }
+    if let Some(lm) = last_modified.filter(|s| !s.is_empty()) {
+        req.push_str(&format!("If-Modified-Since: {lm}\r\n"));
+    }
+    req.push_str("\r\n");
+    req
 }
 
 #[cfg(feature = "encrypted-dns")]
@@ -1219,16 +1248,7 @@ async fn fetch_list_https(
             .map_err(|_| "tls handshake timeout".to_string())?
             .map_err(|e| format!("tls handshake failed: {e}"))?;
 
-        let mut req = format!(
-            "GET {path} HTTP/1.1\r\n             Host: {host}\r\n             User-Agent: CellularCurse/2.7\r\n             Accept: text/plain, */*\r\n             Accept-Encoding: identity\r\n             Connection: close\r\n"
-        );
-        if let Some(et) = etag.filter(|s| !s.is_empty()) {
-            req.push_str(&format!("If-None-Match: {et}\r\n"));
-        }
-        if let Some(lm) = last_modified.filter(|s| !s.is_empty()) {
-            req.push_str(&format!("If-Modified-Since: {lm}\r\n"));
-        }
-        req.push_str("\r\n");
+        let req = build_list_http_request(&host, &path, etag, last_modified);
 
         tls.write_all(req.as_bytes())
             .await
@@ -1602,5 +1622,20 @@ mod tests {
                 "critical/non-ad domain must NOT be blocked: {safe}"
             );
         }
+    }
+
+    #[test]
+    fn adblock_http_request_headers_have_no_leading_whitespace() {
+        let req = build_list_http_request(
+            "raw.githubusercontent.com",
+            "/hagezi/dns-blocklists/main/domains/pro.txt",
+            Some("\"abc\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert!(req.ends_with("\r\n\r\n"));
+        for line in req.split("\r\n").filter(|l| !l.is_empty()) {
+            assert!(!line.starts_with(' ') && !line.starts_with('\t'), "invalid leading whitespace in HTTP header: {line:?}");
+        }
+        assert!(req.contains("\r\nHost: raw.githubusercontent.com\r\n"));
     }
 }

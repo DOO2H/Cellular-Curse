@@ -530,6 +530,11 @@ impl CellularCurseConfig {
 
         // 2. Fallback path (e.g., Dopamine RootHide EPERM on creating new files in .jbroot/etc):
         //    Open existing file without pre-truncating, write full payload, trim with set_len, fsync.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+        }
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create(true)

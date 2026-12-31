@@ -2066,6 +2066,12 @@ fn run_utun_loop(
     let mut tcp_sessions: HashMap<FlowKey, TcpProxySession> = HashMap::new();
     let mut smol_sessions: HashMap<FlowKey, SmolTcpFlow<PacketOrigin>> = HashMap::new();
     let mut smol_health = SmolTcpHealthGuard::new();
+    let mut smol_first_syn_logged = false;
+    let mut smol_last_log_at = Instant::now() - Duration::from_secs(60);
+    eprintln!(
+        "[cellular-curse][smoltcp] engine init: hotspot_smoltcp={} utun_smoltcp={} hotspot_mtu={} utun_mtu={}",
+        utun_cfg.hotspot_smoltcp_enabled, utun_cfg.utun_smoltcp_enabled, hotspot_mtu, utun_cfg.mtu
+    );
     let mut pending_dns: Vec<PendingDnsQuery> = Vec::new();
     let mut pending_dns_v6: Vec<PendingDnsQueryV6> = Vec::new();
     let mut pending_utun_dns_v6: Vec<PendingUtunDnsV6> = Vec::new();
@@ -3061,6 +3067,7 @@ fn run_utun_loop(
         let mut earliest_smol_poll_ms: Option<u64> = None;
         if !smol_sessions.is_empty() {
             let mut dead_smol_keys: Vec<(FlowKey, bool)> = Vec::new();
+            let smol_count_now = smol_sessions.len();
             for (&key, sess) in smol_sessions.iter_mut() {
                 let sess_origin = sess.origin;
                 let flow_res = catch_unwind(AssertUnwindSafe(|| {
@@ -3072,6 +3079,14 @@ fn run_utun_loop(
                     }
                     if outcome.just_established && matches!(sess_origin, PacketOrigin::HotspotBpf { .. }) {
                         smol_health.record_established();
+                        if !smol_first_syn_logged || smol_last_log_at.elapsed() >= Duration::from_secs(30) {
+                            smol_first_syn_logged = true;
+                            smol_last_log_at = Instant::now();
+                            eprintln!(
+                                "[cellular-curse][smoltcp] hotspot flow established: {}:{} -> {}:{} (active_smoltcp={})",
+                                sess.client_ip, sess.client_port, sess.remote_ip, sess.remote_port, smol_count_now
+                            );
+                        }
                     }
                     if outcome.dead {
                         dead_smol_keys.push((key, outcome.send_rst));

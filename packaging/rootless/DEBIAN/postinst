@@ -1,12 +1,13 @@
 #!/bin/sh
 set -e
-mkdir -p /var/jb/var/log/cellular-curse /var/jb/etc/cellular-curse
+mkdir -p /var/jb/var/log/cellular-curse /var/jb/etc/cellular-curse /var/jb/var/lib/cellular-curse/adblock
+chflags -R nouchg,noschg /var/jb/etc/cellular-curse /var/jb/var/log/cellular-curse /var/jb/var/lib/cellular-curse 2>/dev/null || true
 rm -f /var/jb/etc/cellular-curse/config.toml.tmp /var/jb/etc/cellular-curse/config.toml.tmp.* 2>/dev/null || true
 if [ ! -f /var/jb/etc/cellular-curse/config.toml ] && [ -f /var/jb/etc/cellular-curse/config.toml.default ]; then
     cp /var/jb/etc/cellular-curse/config.toml.default /var/jb/etc/cellular-curse/config.toml
 fi
-chown -R root:wheel /var/jb/etc/cellular-curse /var/jb/var/log/cellular-curse 2>/dev/null || true
-chmod 0755 /var/jb/etc/cellular-curse /var/jb/var/log/cellular-curse 2>/dev/null || true
+chown -R root:wheel /var/jb/etc/cellular-curse /var/jb/var/log/cellular-curse /var/jb/var/lib/cellular-curse 2>/dev/null || true
+chmod 0755 /var/jb/etc/cellular-curse /var/jb/var/log/cellular-curse /var/jb/var/lib/cellular-curse /var/jb/var/lib/cellular-curse/adblock 2>/dev/null || true
 [ -f /var/jb/etc/cellular-curse/config.toml ] && chmod 0644 /var/jb/etc/cellular-curse/config.toml 2>/dev/null || true
 PLIST="/var/jb/Library/LaunchDaemons/com.cellularcurse.daemon.plist"
 LABEL="com.cellularcurse.daemon"
